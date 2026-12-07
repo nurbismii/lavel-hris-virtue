@@ -1,6 +1,36 @@
 (function ($) {
     'use strict';
     $(function () {
+        const rupiahFields = '[data-payroll-rupiah]';
+        const rupiahFormat = new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', maximumFractionDigits: 0 });
+
+        function rupiahDigits(value) {
+            const amount = value.trim().replace(/^Rp\s*/i, '');
+            if (!/^(?:\d+|\d{1,3}(?:\.\d{3})+)$/.test(amount)) {
+                return null;
+            }
+            return amount.replace(/\./g, '').replace(/^0+(?=\d)/, '');
+        }
+
+        function showRupiah(input) {
+            const digits = rupiahDigits(input.value);
+            if (digits !== null && Number.isSafeInteger(Number(digits))) {
+                input.value = rupiahFormat.format(Number(digits));
+            }
+        }
+
+        document.querySelectorAll(rupiahFields).forEach(function (input) {
+            input.type = 'text';
+            input.inputMode = 'numeric';
+            showRupiah(input);
+            input.addEventListener('focus', function () {
+                input.value = rupiahDigits(input.value) ?? input.value;
+            });
+            input.addEventListener('blur', function () {
+                showRupiah(input);
+            });
+        });
+
         function error(xhr) {
             const body = xhr.responseJSON || {};
             let message = body.message || 'Permintaan belum berhasil. Silakan coba lagi.';
@@ -12,13 +42,6 @@
             window.AppDialog.alert('Proses belum berhasil', message, 'error');
             return message;
         }
-        $('[data-payroll-prepare]').on('click', function () {
-            const employer = this.form.elements.employer_id;
-            const period = this.form.elements.period;
-            if (!employer.reportValidity() || !period.reportValidity()) { return; }
-            const query = 'employer_id=' + encodeURIComponent(employer.value) + '&period=' + encodeURIComponent(period.value);
-            window.location.assign(this.getAttribute('data-payroll-prepare') + '?' + query);
-        });
         $('[name="verify_profile"]').on('change', function () {
             this.form.querySelector('[data-payroll-profile]').disabled = !this.checked;
         });
@@ -38,7 +61,15 @@
             button.prop('disabled', true).text(button.attr('data-loading') || 'Memproses...');
             function reset() { form.data('busy', false); button.prop('disabled', false).text(original); }
             function submit() {
-                $.ajax({ url: form.attr('action'), method: 'POST', data: new FormData(form[0]), processData: false, contentType: false,
+                const data = new FormData(form[0]);
+                form[0].querySelectorAll(rupiahFields).forEach(function (input) {
+                    const value = data.get(input.name);
+                    const digits = value === null ? null : rupiahDigits(value);
+                    if (digits !== null) {
+                        data.set(input.name, digits);
+                    }
+                });
+                $.ajax({ url: form.attr('action'), method: 'POST', data: data, processData: false, contentType: false,
                     dataType: 'json', headers: { Accept: 'application/json' },
                     success: function (response) {
                         if (!response.success) { error({ responseJSON: response }); return; }

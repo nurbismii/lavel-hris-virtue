@@ -22,6 +22,7 @@ use PhpOffice\PhpSpreadsheet\Cell\DataType;
 use PhpOffice\PhpSpreadsheet\IOFactory;
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
 use PhpOffice\PhpSpreadsheet\Writer\Xlsx;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
 
 class PayrollWorkflowTest extends TestCase
@@ -32,8 +33,10 @@ class PayrollWorkflowTest extends TestCase
     {
         parent::setUp();
         config(['database.default'=>'sqlite','database.connections.sqlite'=>['driver'=>'sqlite','database'=>':memory:','prefix'=>''],
+            'database.connections.epayslip'=>['driver'=>'sqlite','database'=>':memory:','prefix'=>''],
             'cache.default'=>'array','payroll.connection'=>'database']);
-        DB::purge('sqlite'); DB::reconnect('sqlite'); Storage::fake('local'); Queue::fake();
+        foreach (['sqlite', 'epayslip'] as $connection) { DB::purge($connection); DB::reconnect($connection); }
+        Storage::fake('local'); Queue::fake();
         $this->mock(AuditTrailService::class)->shouldReceive('record')->andReturnNull();
         Schema::create('perusahaan',function (Blueprint $t) { $t->softDeletes(); $t->string('deleted_by', 36)->nullable(); $t->increments('id'); $t->string('nama_perusahaan'); $t->string('kode_perusahaan'); });
         Schema::create('departemens',function (Blueprint $t) { $t->softDeletes(); $t->string('deleted_by', 36)->nullable(); $t->increments('id'); $t->unsignedInteger('perusahaan_id'); $t->string('departemen'); });
@@ -61,7 +64,7 @@ class PayrollWorkflowTest extends TestCase
     protected function tearDown(): void
     {
         foreach ($this->paths as $path) { if (is_file($path)) { unlink($path); } }
-        DB::disconnect('sqlite'); parent::tearDown();
+        DB::disconnect('sqlite'); DB::disconnect('epayslip'); parent::tearDown();
     }
 
     public function test_payroll_job_uses_the_connection_queue_unless_an_override_is_configured(): void
@@ -305,6 +308,42 @@ class PayrollWorkflowTest extends TestCase
             ->assertViewHas('employees', fn ($employees) => $employees->pluck('nik')->all() === ['00123']);
     }
 
+    public function test_native_payroll_ignores_resignation_before_entry_for_active_employees(): void
+    {
+        $this->hrisFixtures();
+        $employee = DB::table('employees')->where('nik', '00123');
+        $employee->update(['tgl_resign'=>'2022-12-19']);
+        $defaults = ['nama_karyawan'=>'Karyawan Uji', 'departemen_id'=>1, 'entry_date'=>'2022-12-20'];
+        DB::table('employees')->insert([
+            $defaults + ['nik'=>'00234', 'no_ktp'=>'0000000000000002', 'status_resign'=>'RESIGN', 'tgl_resign'=>'2022-12-19'],
+            $defaults + ['nik'=>'00345', 'no_ktp'=>'0000000000000003', 'status_resign'=>'AKTIF', 'tgl_resign'=>'2025-11-30'],
+        ]);
+
+        $this->actingAs($this->actor());
+        $scope = ['employer_id'=>1, 'period'=>'2026-01'];
+        $settings = $scope + ['tax_period'=>'2026-01', 'pay_date'=>'2026-01-25'];
+        $this->get(route('payroll.inputs', $scope))->assertOk()
+            ->assertViewHas('employees', fn ($employees) => $employees->pluck('nik')->all() === ['00123']);
+        $this->get(route('payroll.inputs.edit', ['nik'=>'00123'] + $scope))->assertOk();
+        $this->postJson(route('payroll.inputs.save', '00123'), $scope + ['revision'=>0, 'verify_profile'=>1,
+            'profile'=>$this->nativeProfile(), 'minutes'=>[1=>0]])->assertOk();
+
+        $this->postJson(route('payroll.calculate'), $settings)->assertStatus(202);
+        $history = ImportHistory::latest('id')->firstOrFail();
+        (new ProcessPayrollImport($history->id))->handle(app(PayrollService::class));
+        $item = $history->items()->firstOrFail();
+        $this->assertSame('awaiting_confirmation', $history->fresh()->status, $item->message);
+        $this->assertSame(['00123'], $history->items()->pluck('nik')->all());
+        $this->assertSame(0, $item->payload['input']['last_period']);
+
+        $employee->update(['tgl_resign'=>'2026-01-31']);
+        $this->postJson(route('payroll.calculate'), $settings)->assertStatus(202);
+        $history = ImportHistory::latest('id')->firstOrFail();
+        (new ProcessPayrollImport($history->id))->handle(app(PayrollService::class));
+        $this->assertSame('validation_failed', $history->fresh()->status);
+        $this->assertStringContainsString('tandai masa terakhir', $history->items()->firstOrFail()->message);
+    }
+
     public function test_native_payroll_prepares_calculates_and_finalizes_without_an_upload(): void
     {
         $this->hrisFixtures();
@@ -312,7 +351,7 @@ class PayrollWorkflowTest extends TestCase
         $scope = ['employer_id'=>1,'period'=>'2026-01'];
         $start = $scope + ['tax_period'=>'2026-01','pay_date'=>'2026-01-25'];
         $edit = ['nik'=>'00123'] + $scope;
-        $this->get(route('payroll.index'))->assertOk()->assertSee('Hitung payroll dari HRIS')->assertSee('Siapkan data karyawan');
+        $this->get(route('payroll.index'))->assertOk()->assertSee('Siapkan data karyawan');
         $this->get(route('payroll.inputs', $scope))->assertOk()->assertSee('Perlu konfirmasi');
         $this->get(route('payroll.inputs.edit', $edit))->assertOk()->assertSee('Bonus dan potongan periode ini')->assertSee('Perintah 180 menit');
         $this->get(route('payroll.inputs.edit', ['nik'=>'00123','employer_id'=>2,'period'=>'2026-01']))->assertNotFound();
@@ -355,6 +394,192 @@ class PayrollWorkflowTest extends TestCase
         $this->assertSame(0, $nextPayload['columns']['W']);
         $this->assertSame('TK/0', $nextPayload['input']['ptkp']);
         $this->assertSame($p['result']['tax_gross'], $nextPayload['input']['ytd_gross']);
+    }
+
+    public function test_native_payroll_preparation_shows_readiness_before_calculation(): void
+    {
+        $this->hrisFixtures();
+        DB::table('employees')->insert([
+            'nik'=>'00234', 'nama_karyawan'=>'Karyawan Tanpa Upah', 'departemen_id'=>1,
+            'no_ktp'=>'0000000000000002', 'entry_date'=>'2022-12-20',
+        ]);
+        $this->actingAs($this->actor());
+        $scope = ['employer_id'=>1, 'period'=>'2026-01'];
+
+        $index = $this->get(route('payroll.index', $scope))->assertOk()->assertSee('Siapkan data karyawan');
+        $this->assertEqualsCanonicalizing(['employer_id', 'period'],
+            $this->payrollFormFieldNames($index->getContent(), route('payroll.inputs'), 'get'));
+        $index->assertDontSee('action="'.route('payroll.calculate').'"', false);
+
+        $prepare = $this->get(route('payroll.inputs', $scope + ['q'=>'00123']))->assertOk()
+            ->assertSee('Upah tersedia')->assertSee('Perlu konfirmasi')->assertSee('Hitung payroll');
+        $this->assertEqualsCanonicalizing(['employer_id', 'period', 'pay_date', 'tax_period'],
+            array_values(array_diff($this->payrollFormFieldNames($prepare->getContent(), route('payroll.calculate'), 'post'), ['_token'])));
+        $this->get(route('payroll.inputs', $scope + ['q'=>'00234']))->assertOk()
+            ->assertSee('Karyawan Tanpa Upah')->assertSee('Lengkapi Riwayat Upah')
+            ->assertSee('Menunggu Riwayat Upah')->assertDontSee('Perlu konfirmasi');
+
+        $this->postJson(route('payroll.inputs.save', '00123'), $scope + [
+            'revision'=>0, 'verify_profile'=>1, 'profile'=>$this->nativeProfile(), 'components'=>['W'=>125000],
+        ])->assertOk()->assertJsonPath('data.redirect_url', route('payroll.inputs', $scope));
+        $this->get(route('payroll.inputs', $scope + ['q'=>'00123']))->assertOk()
+            ->assertSee('Upah tersedia')->assertSee('Profil tersimpan')->assertSee('Isian tersimpan');
+
+        DB::table('employee_salary_histories')->insert([
+            'employee_nik'=>'00123', 'effective_from'=>'2026-01-01', 'basic_salary'=>9500000, 'fixed_allowance'=>1000000,
+            'reason'=>'Perubahan upah uji', 'reference'=>'UJI', 'import_history_id'=>1, 'row_number'=>3,
+            'approved_by'=>'test', 'approved_at'=>now(),
+        ]);
+        $this->get(route('payroll.inputs', $scope + ['q'=>'00123']))->assertOk()
+            ->assertSee('Upah tersedia')->assertSee('Konfirmasi ulang')->assertDontSee('Profil tersimpan');
+        Queue::assertNothingPushed();
+    }
+
+    private function payrollFormFieldNames(string $html, string $action, string $method): array
+    {
+        $document = new \DOMDocument();
+        $document->loadHTML($html, LIBXML_NOERROR | LIBXML_NOWARNING);
+        $xpath = new \DOMXPath($document);
+        $path = '//form[@action="'.$action.'"][translate(@method, "GETPOS", "getpos")="'.$method.'"]//*[@name]/@name';
+
+        return array_map(static fn (\DOMAttr $attribute): string => $attribute->value, iterator_to_array($xpath->query($path)));
+    }
+
+    public function test_native_payroll_prefills_bpjs_tk_from_matching_vpayslip_jht(): void
+    {
+        $this->hrisFixtures();
+        $this->bpjsPayslipFixtures([['nm_perusahaan' => ' vdNi ']], [
+            [],
+            ['periode'=>'2026-02', 'mulai_periode'=>'2026-01-16', 'akhir_periode'=>'2026-02-15', 'jht'=>'20000'],
+        ]);
+        $this->actingAs($this->actor());
+        $edit = route('payroll.inputs.edit', ['nik'=>'00123', 'employer_id'=>1, 'period'=>'2026-03']);
+        $expected = ['amount'=>4500000, 'period'=>'2026-03'];
+
+        $response = $this->get($edit)->assertOk()->assertViewHas('bpjsTkSuggestion', fn ($suggestion) => $suggestion === $expected)
+            ->assertSee('Perkiraan dari potongan JHT V-Payslip periode 2026-03');
+        $this->assertMatchesRegularExpression('/id="profile-upah_bpjs_tk"[^>]*value="4500000"/', $response->getContent());
+        $this->assertMatchesRegularExpression('/id="profile-upah_bpjs_kes"[^>]*value="10000000"/', $response->getContent());
+        $this->assertMatchesRegularExpression('/id="profile-upah_minimum"[^>]*value=""/', $response->getContent());
+
+        DB::connection('epayslip')->table('data_karyawans')->where('id', 1)->update(['nm_perusahaan' => '  perusahaan  uji ']);
+        $this->get($edit)->assertOk()->assertViewHas('bpjsTkSuggestion', fn ($suggestion) => $suggestion === $expected);
+
+        DB::table('employee_salary_histories')->where('employee_nik', '00123')->delete();
+        $response = $this->get($edit)->assertOk()->assertSee('Menunggu Riwayat Upah')
+            ->assertSee('Perkiraan dari potongan JHT V-Payslip periode 2026-03');
+        $this->assertMatchesRegularExpression('/id="profile-upah_bpjs_tk"[^>]*data-payroll-rupiah value="4500000"/', $response->getContent());
+    }
+
+    public function test_native_payroll_prefills_bpjs_tk_from_the_previous_full_slip(): void
+    {
+        $this->hrisFixtures();
+        $this->bpjsPayslipFixtures([[]], [
+            ['status_gaji'=>'PRORATE'],
+            ['periode'=>'2026-02', 'mulai_periode'=>'2026-01-16', 'akhir_periode'=>'2026-02-15', 'jht'=>'60000'],
+        ]);
+
+        $response = $this->actingAs($this->actor())->get(route('payroll.inputs.edit', [
+            'nik'=>'00123', 'employer_id'=>1, 'period'=>'2026-03',
+        ]))->assertOk()->assertViewHas('bpjsTkSuggestion', fn ($suggestion) => $suggestion === ['amount'=>3000000, 'period'=>'2026-02'])
+            ->assertSee('Perkiraan dari potongan JHT V-Payslip periode 2026-02');
+        $this->assertMatchesRegularExpression('/id="profile-upah_bpjs_tk"[^>]*value="3000000"/', $response->getContent());
+    }
+
+    public function test_native_payroll_requires_manual_bpjs_tk_for_january_without_a_payslip_lookup(): void
+    {
+        $this->hrisFixtures();
+        $this->bpjsPayslipFixtures([[]], [
+            ['periode'=>'2026-01', 'mulai_periode'=>'2025-12-16', 'akhir_periode'=>'2026-01-15'],
+            ['periode'=>'2025-12', 'mulai_periode'=>'2025-11-16', 'akhir_periode'=>'2025-12-15'],
+        ]);
+        $epayslip = DB::connection('epayslip');
+        $epayslip->enableQueryLog();
+
+        $response = $this->actingAs($this->actor())->get(route('payroll.inputs.edit', [
+            'nik'=>'00123', 'employer_id'=>1, 'period'=>'2026-01',
+        ]))->assertOk()->assertViewHas('bpjsTkSuggestion', fn ($suggestion) => $suggestion === null)
+            ->assertSee('cut-off Desember–Januari')
+            ->assertDontSee('Perkiraan dari potongan JHT V-Payslip');
+        $this->assertSame([], $epayslip->getQueryLog());
+        $this->assertMatchesRegularExpression('/id="profile-upah_bpjs_tk"[^>]*value=""/', $response->getContent());
+    }
+
+    #[DataProvider('unusableBpjsPayslips')]
+    public function test_native_payroll_leaves_bpjs_tk_blank_without_a_reliable_slip(array $employees, array $slips, string $period = '2026-03'): void
+    {
+        $this->hrisFixtures();
+        $this->bpjsPayslipFixtures($employees, $slips);
+
+        $response = $this->actingAs($this->actor())->get(route('payroll.inputs.edit', [
+            'nik'=>'00123', 'employer_id'=>1, 'period'=>$period,
+        ]))->assertOk()->assertViewHas('bpjsTkSuggestion', fn ($suggestion) => $suggestion === null)
+            ->assertDontSee('Perkiraan dari potongan JHT V-Payslip');
+        $this->assertMatchesRegularExpression('/id="profile-upah_bpjs_tk"[^>]*value=""/', $response->getContent());
+    }
+
+    public static function unusableBpjsPayslips(): array
+    {
+        $previousFull = ['periode'=>'2026-02', 'mulai_periode'=>'2026-01-16', 'akhir_periode'=>'2026-02-15'];
+
+        return [
+            'missing slip'=>[[[]], []],
+            'older than previous period'=>[[[]], [$previousFull], '2026-04'],
+            'wrong start date'=>[[[]], [['mulai_periode'=>'2026-02-17']]],
+            'wrong end date'=>[[[]], [['akhir_periode'=>'2026-03-16']]],
+            'prorated slip'=>[[[]], [['status_gaji'=>'PRORATE']]],
+            'ambiguous current slips despite usable previous slip'=>[[[]], [[], ['jht'=>'180000'], $previousFull]],
+            'ambiguous identity'=>[[[], []], [[]]],
+            'wrong company'=>[[['nm_perusahaan'=>'VDNIP']], [[]]],
+            'wrong KTP'=>[[['no_ktp'=>'0000000000000002']], [[]]],
+            'invalid current JHT despite usable previous slip'=>[[[]], [['jht'=>'0'], $previousFull]],
+        ];
+    }
+
+    public function test_native_payroll_preserves_previously_confirmed_bpjs_tk(): void
+    {
+        $this->hrisFixtures();
+        $this->bpjsPayslipFixtures([[]], [[]]);
+        $this->actingAs($this->actor())->postJson(route('payroll.inputs.save', ['nik'=>'00123']), [
+            'employer_id'=>1, 'period'=>'2026-02', 'revision'=>0, 'verify_profile'=>1, 'profile'=>$this->nativeProfile(),
+        ])->assertOk();
+
+        $response = $this->get(route('payroll.inputs.edit', ['nik'=>'00123', 'employer_id'=>1, 'period'=>'2026-03']))
+            ->assertOk()->assertViewHas('bpjsTkSuggestion', fn ($suggestion) => $suggestion === null)
+            ->assertDontSee('Perkiraan dari potongan JHT V-Payslip');
+        $this->assertMatchesRegularExpression('/id="profile-upah_bpjs_tk"[^>]*value="10000000"/', $response->getContent());
+    }
+
+    private function bpjsPayslipFixtures(array $employees, array $slips): void
+    {
+        $schema = Schema::connection('epayslip');
+        $schema->create('data_karyawans', function (Blueprint $table) {
+            $table->id();
+            $table->string('nik');
+            $table->string('no_ktp');
+            $table->string('nm_perusahaan');
+        });
+        $schema->create('komponen_gajis', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('data_karyawan_id');
+            $table->string('periode');
+            $table->date('mulai_periode');
+            $table->date('akhir_periode');
+            $table->string('status_gaji');
+            $table->string('jht')->nullable();
+        });
+        $epayslip = DB::connection('epayslip');
+        foreach ($employees as $employee) {
+            $epayslip->table('data_karyawans')->insert($employee + [
+                'nik'=>'00123', 'no_ktp'=>'0000000000000001', 'nm_perusahaan'=>'VDNI',
+            ]);
+        }
+        foreach ($slips as $slip) {
+            $epayslip->table('komponen_gajis')->insert($slip + [
+                'data_karyawan_id'=>1, 'periode'=>'2026-03', 'mulai_periode'=>'2026-02-16',
+                'akhir_periode'=>'2026-03-15', 'status_gaji'=>'FULL', 'jht'=>'90000',
+            ]);
+        }
     }
 
     public function test_native_payroll_holds_a_preview_when_period_inputs_change(): void
@@ -507,6 +732,7 @@ class PayrollWorkflowTest extends TestCase
     private function hrisFixtures(): void
     {
         (require database_path('migrations/2026_10_31_000001_create_employee_salary_histories_table.php'))->up();
+        (require database_path('migrations/2026_12_06_000001_add_fixed_allowance_components_to_employee_salary_histories.php'))->up();
         (require database_path('migrations/2026_04_23_000003_create_overtime_orders_table.php'))->up();
         Schema::create('work_patterns', function (Blueprint $t) { $t->id(); $t->string('pattern_basis'); $t->text('weekly_work_days'); });
         Schema::create('absensis', function (Blueprint $t) {
@@ -705,15 +931,45 @@ class PayrollWorkflowTest extends TestCase
         $this->assertSame($p['input']['cash_income'] - $p['input']['cash_deductions'] - $p['result']['employee_bpjs'], $p['result']['take_home']);
     }
 
+    public function test_salary_history_fixed_transport_is_paid_once_and_reduces_the_master_breakdown_limit(): void
+    {
+        $this->hrisFixtures();
+        $this->actingAs($this->actor());
+        \App\Models\EmployeeSalaryHistory::firstOrFail()->update(['fixed_allowance_components'=>['M'=>300000]]);
+        $this->postJson(route('salary-components.store'), ['code'=>'JABATAN','name'=>'Jabatan','type'=>'income','fixed'=>1])->assertOk();
+        $component = \App\Models\SalaryComponent::firstOrFail();
+        $scope = ['employer_id'=>1,'period'=>'2026-01'];
+        $input = $scope + ['revision'=>0,'verify_profile'=>1,'profile'=>$this->nativeProfile(),'minutes'=>[1=>0],
+            'components'=>['M'=>125000]];
+        $save = route('payroll.inputs.save', '00123');
+        $this->postJson($save, $input + ['custom'=>[$component->id=>550001]])->assertUnprocessable()->assertJsonValidationErrors('custom');
+        $this->postJson($save, $input + ['custom'=>[$component->id=>550000]])->assertOk();
+
+        $this->postJson(route('payroll.calculate'), $scope + ['tax_period'=>'2026-01','pay_date'=>'2026-01-25'])->assertStatus(202);
+        $history = ImportHistory::latest('id')->firstOrFail();
+        (new ProcessPayrollImport($history->id))->handle(app(PayrollService::class));
+        $item = $history->items()->firstOrFail();
+        $this->assertSame('awaiting_confirmation', $history->fresh()->status, $item->message);
+        $payload = $item->payload;
+        $this->assertSame(['M'=>300000], $payload['hris']['fixed_allowance_components']);
+        $this->assertSame(850000, $payload['hris']['other_fixed_allowance']);
+        $this->assertSame(550000, $payload['hris']['remaining_fixed_allowance']);
+        $this->assertSame(9550000, $payload['columns']['J']);
+        $this->assertSame(425000, $payload['columns']['M']);
+        $this->assertSame(35000, $payload['columns']['K']);
+        $this->assertSame(10000000 + 125000 + 35000 + $payload['columns']['X'], $payload['input']['cash_income']);
+    }
+
     public function test_existing_recurring_fixed_breakdown_is_revalidated_when_calculated(): void
     {
         $this->hrisFixtures(); $this->actingAs($this->actor());
+        \App\Models\EmployeeSalaryHistory::firstOrFail()->update(['fixed_allowance_components'=>['M'=>300000]]);
         $this->postJson(route('salary-components.store'), ['code'=>'LAMA','name'=>'Tunjangan lama','type'=>'income','fixed'=>1])->assertOk();
         $component = \App\Models\SalaryComponent::first();
         $this->postJson(route('payroll.inputs.save','00123'), ['employer_id'=>1,'period'=>'2026-01','revision'=>0,'verify_profile'=>1,'profile'=>$this->nativeProfile(),'minutes'=>[1=>0]])->assertOk();
         $old = PayrollInput::first();
         $data = $old->data;
-        $data['custom_recurring'] = app(\App\Services\Payroll\SalaryComponentService::class)->snapshots([$component->id=>900000], true);
+        $data['custom_recurring'] = app(\App\Services\Payroll\SalaryComponentService::class)->snapshots([$component->id=>600000], true);
         PayrollInput::create(['employer_id'=>1,'period'=>'2026-01','employee_nik'=>'00123','created_by'=>$old->created_by,'data'=>$data]);
         $this->postJson(route('payroll.calculate'), ['employer_id'=>1,'period'=>'2026-01','tax_period'=>'2026-01','pay_date'=>'2026-01-25'])->assertStatus(202);
         $history = ImportHistory::latest('id')->first();

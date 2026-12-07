@@ -8,6 +8,8 @@ use Illuminate\Validation\ValidationException;
 
 class PayrollCalculator
 {
+    public const EMPLOYEE_JHT_RATE_BPS = 200;
+
     public function calculate(array $input, string $month): array
     {
         $rules = [
@@ -82,7 +84,7 @@ class PayrollCalculator
             'employee_health'=>$this->contribution($health, 100),
             'extra_family'=>$this->contribution($health, 100 * (int) $input['extra_family']),
             'employer_health'=>$this->contribution($health, 400),
-            'employee_jht'=>$input['jht_active'] ? $this->contribution($tk, 200) : 0,
+            'employee_jht'=>$input['jht_active'] ? $this->contribution($tk, self::EMPLOYEE_JHT_RATE_BPS) : 0,
             'employer_jht'=>$input['jht_active'] ? $this->contribution($tk, 370) : 0,
             'employee_jp'=>$input['jp_active'] ? $this->contribution(min($tk, $jpCap), 100) : 0,
             'employer_jp'=>$input['jp_active'] ? $this->contribution(min($tk, $jpCap), 200) : 0,

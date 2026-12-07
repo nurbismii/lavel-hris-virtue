@@ -75,7 +75,18 @@ class EmployeeSalaryService
         if ($other < 0) {
             throw ValidationException::withMessages(['custom'=>'Tunjangan tetap dalam riwayat lebih kecil dari tunjangan masa kerja yang dihitung. Periksa Riwayat Upah sebelum melanjutkan.']);
         }
-        return ['tenure_years'=>$years, 'tenure_allowance'=>$tenure, 'other_fixed_allowance'=>$other];
+        $components = array_intersect_key($salary->fixed_allowance_components ?? [], EmployeeSalaryHistory::FIXED_PAYROLL_COMPONENTS);
+        $remaining = $other - array_sum($components);
+        if ($remaining < 0) {
+            throw ValidationException::withMessages(['custom'=>'Jumlah rincian tunjangan tetap dalam Riwayat Upah melebihi tunjangan tetap setelah masa kerja. Periksa Riwayat Upah sebelum melanjutkan.']);
+        }
+        return [
+            'tenure_years'=>$years,
+            'tenure_allowance'=>$tenure,
+            'other_fixed_allowance'=>$other,
+            'remaining_fixed_allowance'=>$remaining,
+            'fixed_allowance_components'=>$components,
+        ];
     }
 
     public function basis(float $basic, float $fixed, float $nonFixed): float

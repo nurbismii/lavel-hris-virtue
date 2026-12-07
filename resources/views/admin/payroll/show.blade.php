@@ -52,6 +52,9 @@
                 <details class="payroll-detail"><summary>Komponen dari HRIS</summary><dl>
                     <dt>Gaji pokok</dt><dd>Rp {{ number_format($p['hris']['basic_salary'], 0, ',', '.') }}</dd>
                     <dt>Tunjangan tetap lain</dt><dd>Rp {{ number_format($p['hris']['other_fixed_allowance'], 0, ',', '.') }}</dd>
+                    @foreach($p['hris']['fixed_allowance_components'] ?? [] as $column => $amount)
+                        <dt>{{ \App\Services\Payroll\PayrollInputs::PAY_FIELDS[$column] ?? $column }} (tetap)</dt><dd>Rp {{ number_format($amount, 0, ',', '.') }}</dd>
+                    @endforeach
                     <dt>Masa kerja</dt><dd>{{ $p['hris']['tenure_years'] }} tahun penuh · Rp {{ number_format($p['columns']['N'], 0, ',', '.') }}</dd>
                     <dt>Uang makan</dt><dd>{{ count($p['hris']['meal_attendance']) }} hari hadir · Rp {{ number_format($p['columns']['K'], 0, ',', '.') }}</dd>
                     <dt>Insentif roster</dt><dd>{{ count($p['hris']['roster_incentive']) }} hari · Rp {{ number_format($p['columns']['X'], 0, ',', '.') }}</dd>

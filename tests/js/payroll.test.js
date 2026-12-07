@@ -8,11 +8,21 @@ const adminSource = fs.readFileSync(path.join(__dirname, '../../public/assets/js
 
 function screen(options = {}) {
     const elements = new Map(), requests = [], dialogs = [], timers = [];
+    const fields = (options.fields || []).map(field => ({
+        ...field, handlers: {}, addEventListener(event, callback) { this.handlers[event] = callback; }
+    }));
+    const querySelectorAll = selector => selector === '[data-payroll-rupiah]' ? fields.filter(field => field.rupiah) : [];
+    function submittedData() {
+        const data = new FormData();
+        fields.filter(field => !field.disabled).forEach(field => data.append(field.name, field.value));
+        return data;
+    }
     const location = { reloads: 0, reload() { this.reloads++; }, assign(url) { this.url = url; } };
     let now = 0;
     function element(id) {
         if (!elements.has(id)) {
             const e = { length: 1, attrs: {}, values: {}, handlers: {}, label: 'Submit', props: {},
+                querySelectorAll,
                 on(event, fn) { this.handlers[event] = fn; return this; },
                 data(key, value) { if (arguments.length === 1) { return this.values[key]; } this.values[key] = value; return this; },
                 attr(key) { return this.attrs[key]; }, find(selector) { return element(id + (selector === '[data-form-error]' ? '-error' : '-button')); },
@@ -27,7 +37,7 @@ function screen(options = {}) {
     element('#payroll-process').attrs = { 'data-initial-status': 'queued', 'data-status-url': '/status' };
     function $(value) { if (typeof value === 'function') { value(); return; } return typeof value === 'string' ? element(value) : value; }
     $.ajax = request => requests.push(request);
-    vm.runInNewContext(options.admin ? adminSource : source, { jQuery: $, FormData: function () {}, Promise, Date: { now: () => now },
+    vm.runInNewContext(options.admin ? adminSource : source, { jQuery: $, FormData: submittedData, document: { querySelectorAll }, Promise, Date: { now: () => now },
         setTimeout(fn) { timers.push(fn); return timers.length; }, clearTimeout() {},
         window: { location, AppDialog: { alert(title, message) { dialogs.push({ title, message }); return Promise.resolve(); }, confirm() { return Promise.resolve(options.confirm !== false); } } }
     });
@@ -35,8 +45,40 @@ function screen(options = {}) {
         const form = element('#form'); form.attrs = { action: '/submit', 'data-confirm': confirm ? 'true' : 'false', 'data-confirm-text': confirm ? 'Pulihkan data?' : '' };
         element(options.admin ? '[data-admin-submit]' : '[data-payroll-submit]').handlers.submit.call(form, { preventDefault() {} }); return form;
     }
-    return { element, requests, dialogs, timers, location, submit, advance(ms) { now += ms; } };
+    return { element, fields, requests, dialogs, timers, location, submit, advance(ms) { now += ms; } };
 }
+
+test('payroll displays Rupiah and submits only whole, unformatted amounts', () => {
+    const s = screen({ fields: [
+        { name: 'profile[upah_bpjs_tk]', value: '4500000', rupiah: true },
+        { name: 'components[W]', value: '0', rupiah: true },
+        { name: 'components[AC]', value: '', rupiah: true },
+        { name: 'manual_overtime', value: '', rupiah: true },
+        { name: 'recurring[L]', value: '125000', rupiah: true, disabled: true },
+        { name: 'minutes[1]', value: '60' }
+    ] });
+    const [bpjs, bonus, deduction, overtime] = s.fields;
+    assert.match(bpjs.value, /^Rp\s4\.500\.000$/);
+    assert.equal(bpjs.inputMode, 'numeric');
+    assert.match(bonus.value, /^Rp\s0$/);
+    bpjs.handlers.focus();
+    assert.equal(bpjs.value, '4500000');
+    bpjs.value = 'Rp 4.650.000';
+    bpjs.handlers.blur();
+    assert.match(bpjs.value, /^Rp\s4\.650\.000$/);
+    overtime.value = '12,50';
+    overtime.handlers.blur();
+    assert.equal(deduction.value, '');
+
+    s.submit();
+    const data = s.requests[0].data;
+    assert.equal(data.get(bpjs.name), '4650000');
+    assert.equal(data.get(bonus.name), '0');
+    assert.equal(data.get(deduction.name), '');
+    assert.equal(data.get(overtime.name), '12,50');
+    assert.equal(data.has('recurring[L]'), false);
+    assert.equal(data.get('minutes[1]'), '60');
+});
 
 test('payroll prevents double submit and preserves the form after validation failure', () => {
     const s = screen(); const form = s.submit(); s.submit();
@@ -67,21 +109,6 @@ test('cancelling recovery submits nothing and releases its action button', async
     assert.equal(s.requests.length, 0);
     assert.equal(form.values.busy, false);
     assert.equal(s.element('#form-button').props.disabled, false);
-});
-
-test('employee setup opens for the selected company and period without starting a calculation', () => {
-    const s = screen();
-    const prepare = s.element('[data-payroll-prepare]').handlers.click;
-    const button = { getAttribute: () => '/payroll/isian', form: { elements: {
-        employer_id: { value: '2', reportValidity: () => false },
-        period: { value: '2026-10', reportValidity: () => true }
-    } } };
-    prepare.call(button);
-    assert.equal(s.location.url, undefined);
-    button.form.elements.employer_id.reportValidity = () => true;
-    prepare.call(button);
-    assert.equal(s.location.url, '/payroll/isian?employer_id=2&period=2026-10');
-    assert.equal(s.requests.length, 0);
 });
 
 test('cancelling finalization releases the button without submitting', async () => {

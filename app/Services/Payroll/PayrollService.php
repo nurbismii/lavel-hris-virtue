@@ -132,14 +132,14 @@ class PayrollService
                         $this->prepareNativeRow($row, $employee, $settings, $ledgers->get($nik, collect()), $data);
                         $rowMinutes = $row['minutes'];
                         $origin = $source->apply($row['columns'], $employee, $settings, $data, $rowMinutes, $row['manual_overtime']);
-                        app(SalaryComponentService::class)->assertFixedBreakdown($row['custom_components'], $origin['other_fixed_allowance']);
+                        app(SalaryComponentService::class)->assertFixedBreakdown($row['custom_components'], $origin['remaining_fixed_allowance']);
                         if ($rowMinutes) { $this->invalid('Data perintah lembur berubah. Periksa menit yang disahkan pada isian karyawan.'); }
                         if ($row['manual_overtime'] !== null) { $origin['overtime_note'] = $row['overtime_note']; }
                         if ($row['recurring_components']) { $origin['recurring_components'] = $row['recurring_components']; }
                     } else {
                         $origin = $source ? $source->apply($row['columns'], $employee, $settings, $data, $minutes) : null;
                     }
-                    $payload=$this->calculateRow($row,$employee,$settings,$ledgers->get($nik,collect()));
+                    $payload=$this->calculateRow($row, $employee, $settings, $ledgers->get($nik, collect()), $origin['fixed_allowance_components'] ?? []);
                     if (!empty($row['custom_components'])) {
                         $payload['custom_components'] = array_values(array_map(fn ($component) => array_merge($component, [
                             'included_in_wage'=>$component['type'] === 'income' && $component['fixed'],
@@ -210,7 +210,7 @@ class PayrollService
         }
     }
 
-    private function calculateRow(array $row, Employee $employee, array $settings, $ledger): array
+    private function calculateRow(array $row, Employee $employee, array $settings, $ledger, array $fixedAllowanceComponents): array
     {
         $columns=$row['columns']; $p=$row['parameters'];
         if (!$p) { $this->invalid('NIK belum memiliki baris pada sheet PARAMETER.'); }
@@ -218,6 +218,9 @@ class PayrollService
         foreach (array_merge(PayrollWorkbook::INCOME_COLUMNS,['AA','AB','AC']) as $key) {
             if ($key==='J' && ($columns[$key]===null || $columns[$key]==='')) { $this->invalid('SALARY RECEIVED wajib diisi, termasuk bila nilainya 0.'); }
             $columns[$key]=$this->amount($columns[$key] ?? 0,$key);
+        }
+        foreach ($fixedAllowanceComponents as $column=>$amount) {
+            $columns[$column] = $this->amount($columns[$column] + $amount, $column);
         }
         if ($columns['Z']) { $this->invalid('Pesangon/kompensasi/uang pisah memerlukan perlakuan pajak terpisah. Pisahkan pembayaran kolom Z dari payroll ini.'); }
         foreach (['AH'=>'period','AJ'=>'start_date','AK'=>'end_date','AL'=>'pay_date'] as $column=>$field) {
@@ -262,7 +265,10 @@ class PayrollService
         foreach (['ptkp'=>'ptkp','upah_bpjs_tk'=>'wage_tk','upah_bpjs_kes'=>'wage_health','upah_minimum'=>'minimum_wage','jkk_persen'=>'jkk_persen','jht_aktif'=>'jht_active','jp_aktif'=>'jp_active','kes_aktif'=>'health_active','jkk_jkm_aktif'=>'risk_active','keluarga_tambahan'=>'extra_family','masa_terakhir'=>'last_period','bulan_mulai_pajak'=>'start_month','ytd_bulan'=>'ytd_months','ytd_bruto'=>'ytd_gross','ytd_iuran'=>'ytd_contributions','ytd_zakat'=>'ytd_zakat','ytd_pph21'=>'ytd_tax','natura'=>'natura','iuran_pensiun_lain'=>'other_pension','zakat'=>'zakat','subjek_pajak'=>'subjek_pajak','fasilitas'=>'fasilitas','nik_npwp_valid'=>'nik_npwp_valid'] as $key=>$field) {
             $input[$field]=is_string($p[$key] ?? null) ? trim($p[$key]) : ($p[$key] ?? null);
         }
-        if ($employee->tgl_resign && $employee->tgl_resign->format('Y-m')<=$settings['tax_period'] && !(int) $input['last_period']) { $this->invalid('Karyawan sudah berhenti; tandai masa terakhir dan isi saldo YTD untuk rekonsiliasi.'); }
+        $resignationDate = $employee->resignationDateForPayroll();
+        if ($resignationDate && $resignationDate->format('Y-m') <= $settings['tax_period'] && !(int) $input['last_period']) {
+            $this->invalid('Karyawan sudah berhenti; tandai masa terakhir dan isi saldo YTD untuk rekonsiliasi.');
+        }
         $this->checkLedger($settings,$input,$ledger);
         $result=app(PayrollCalculator::class)->calculate($input,$settings['tax_period']);
         $columns['R']=$result['bpjs']['employee_jht']; $columns['S']=$result['bpjs']['employee_jp'];

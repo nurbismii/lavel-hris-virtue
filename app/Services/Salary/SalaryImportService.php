@@ -9,8 +9,11 @@ use App\Models\ImportHistoryItem;
 use App\Models\AttendancePeriodLock;
 use Illuminate\Support\Facades\Schema;
 use App\Services\Storage\SensitiveFileStorageService;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
+use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
 use PhpOffice\PhpSpreadsheet\Shared\Date;
 use RuntimeException;
 
@@ -25,10 +28,13 @@ class SalaryImportService
         }
         $history->items()->delete();
         $history->update(['total_rows' => 0, 'failed_count' => 0, 'success_count' => 0, 'error_message' => null]);
+        $mealRate = (int) config('payroll.meal_allowance_per_day');
+        $componentRules = array_fill_keys(array_values(EmployeeSalaryHistory::FIXED_PAYROLL_COMPONENTS),
+            ['nullable', 'integer', 'min:0', 'max:999999999']);
         $seen = [];
         foreach (app(SalaryWorkbookReader::class)->chunks($path) as $chunk) {
             $employees = Employee::query()->whereIn('nik', array_column($chunk, 'nik'))
-                ->pluck('nama_karyawan', 'nik');
+                ->get(['nik', 'nama_karyawan', 'entry_date'])->keyBy('nik');
             $valid = [];
             $errors = [];
             $lockedEnd = $this->latestLockedEnd();
@@ -45,15 +51,18 @@ class SalaryImportService
                     'gaji_pokok' => ['required', 'numeric', 'min:0.01', 'max:999999999', 'regex:/^\d+(\.\d{1,2})?$/'],
                     'tunjangan_tetap' => ['required', 'numeric', 'min:0', 'max:999999999', 'regex:/^\d+(\.\d{1,2})?$/'],
                     'tunjangan_tidak_tetap' => ['required', 'numeric', 'min:0', 'max:999999999', 'regex:/^\d+(\.\d{1,2})?$/'],
+                    'uang_makan_per_hari' => ['nullable', 'integer', Rule::in([$mealRate])],
                     'berlaku_mulai' => ['required', 'date_format:Y-m-d', 'after_or_equal:2000-01-01', 'before_or_equal:2100-12-31'],
                     'alasan' => ['required', 'string', 'max:255', 'not_regex:/^[=+@]/'],
                     'referensi' => ['required', 'string', 'max:150', 'not_regex:/^[=+@]/'],
-                ], [
+                ] + $componentRules, [
                     'required' => ':attribute wajib diisi (isi 0 jika tidak ada tunjangan).',
+                    'integer' => ':attribute harus berupa rupiah bulat tanpa pemisah ribuan.',
                     'numeric' => ':attribute harus berupa angka tanpa pemisah ribuan.',
                     'regex' => ':attribute harus berupa angka dengan maksimal 2 desimal.',
                     'date_format' => 'Tanggal berlaku harus berformat YYYY-MM-DD atau berupa tanggal Excel.',
                     'not_regex' => ':attribute tidak boleh berupa rumus Excel.',
+                    'uang_makan_per_hari.in' => 'Uang makan per hari harus Rp ' . number_format($mealRate, 0, ',', '.') . '.',
                 ]);
                 $messages = $validator->errors()->all();
                 if (!$employees->has($row['nik'])) {
@@ -80,13 +89,31 @@ class SalaryImportService
             $items = [];
             foreach ($chunk as $number => $row) {
                 $old = $previous[$number] ?? null;
+                $employee = $employees->get($row['nik']);
+                if (!isset($errors[$number])) {
+                    $components = $old?->fixed_allowance_components ?? [];
+                    foreach (EmployeeSalaryHistory::FIXED_PAYROLL_COMPONENTS as $code => $field) {
+                        if (filled($row[$field] ?? null)) {
+                            $amount = (int) $row[$field];
+                            if ($amount === 0) {
+                                unset($components[$code]);
+                            } else {
+                                $components[$code] = $amount;
+                            }
+                        }
+                    }
+                    $row['fixed_allowance_components'] = $components;
+                    if ($error = $this->fixedAllowanceError($row, $employee)) {
+                        $errors[$number] = $error;
+                    }
+                }
                 $row['previous_id'] = $old ? $old->id : null;
                 $row['previous_basic_salary'] = $old ? $old->basic_salary : null;
                 $items[] = [
                     'import_history_id' => $history->id,
                     'category' => isset($errors[$number]) ? ImportHistoryItem::CATEGORY_FAILED : ImportHistoryItem::CATEGORY_UPDATED,
                     'row_number' => $number, 'nik' => mb_substr($row['nik'], 0, 100),
-                    'employee_name' => $employees->get($row['nik']),
+                    'employee_name' => $employee?->nama_karyawan,
                     'message' => mb_substr($errors[$number] ?? ($old && $old->effective_from->toDateString() === $row['berlaku_mulai']
                         ? 'Revisi tanggal efektif yang sama; versi lama tetap disimpan.' : 'Siap dikonfirmasi.'), 0, 500),
                     'payload' => json_encode($row), 'created_at' => now(), 'updated_at' => now(),
@@ -125,7 +152,7 @@ class SalaryImportService
         $history->items()->orderBy('id')->chunkById(200, function ($items) use ($history) {
             DB::transaction(function () use ($items, $history) {
                 $employees = Employee::query()->whereIn('nik', $items->pluck('nik'))->orderBy('nik')
-                    ->lockForUpdate()->pluck('nik')->all();
+                    ->lockForUpdate()->get(['nik', 'entry_date'])->keyBy('nik');
                 $rows = [];
                 foreach ($items as $item) {
                     $rows[$item->id] = $item->payload;
@@ -142,19 +169,26 @@ class SalaryImportService
                         continue;
                     }
                     $row = $item->payload;
+                    $employee = $employees->get($item->nik);
                     $old = $current[$item->id] ?? null;
                     $changed = ($old ? $old->id : null) !== $row['previous_id']
                         && (!$old || (int) $old->import_history_id !== (int) $history->id);
                     $locked = $lockedEnd && $row['berlaku_mulai'] <= $lockedEnd;
-                    if (!in_array($item->nik, $employees, true) || $changed || $locked) {
+                    if (!$employee || $changed || $locked) {
                         $item->update(['category' => ImportHistoryItem::CATEGORY_FAILED,
                             'message' => 'Data upah/karyawan atau penguncian periode berubah setelah pratinjau. Unggah ulang baris ini untuk ditinjau kembali.']);
+                        continue;
+                    }
+                    $row['fixed_allowance_components'] ??= $old?->fixed_allowance_components ?? [];
+                    if ($error = $this->fixedAllowanceError($row, $employee)) {
+                        $item->update(['category' => ImportHistoryItem::CATEGORY_FAILED, 'message' => $error]);
                         continue;
                     }
                     $inserts[] = [
                         'employee_nik' => $item->nik, 'effective_from' => $row['berlaku_mulai'],
                         'basic_salary' => $row['gaji_pokok'], 'fixed_allowance' => $row['tunjangan_tetap'],
                         'non_fixed_allowance' => $row['tunjangan_tidak_tetap'],
+                        'fixed_allowance_components' => $row['fixed_allowance_components'] ? json_encode($row['fixed_allowance_components']) : null,
                         'reason' => $row['alasan'], 'reference' => $row['referensi'],
                         'import_history_id' => $history->id, 'row_number' => $item->row_number,
                         'approved_by' => $history->confirmed_by, 'approved_at' => $history->confirmed_at,
@@ -188,6 +222,24 @@ class SalaryImportService
         $success = EmployeeSalaryHistory::where('import_history_id', $history->id)->count();
         $history->update(['success_count' => $success, 'inserted_count' => $success,
             'failed_count' => $history->items()->where('category', ImportHistoryItem::CATEGORY_FAILED)->count()]);
+    }
+
+    private function fixedAllowanceError(array $row, Employee $employee): ?string
+    {
+        if (!$row['fixed_allowance_components']) {
+            return null;
+        }
+
+        try {
+            app(EmployeeSalaryService::class)->payrollFixedAllowance(new EmployeeSalaryHistory([
+                'fixed_allowance' => $row['tunjangan_tetap'],
+                'fixed_allowance_components' => $row['fixed_allowance_components'],
+            ]), $employee, substr($row['berlaku_mulai'], 0, 7));
+        } catch (ValidationException $exception) {
+            return implode(' ', Arr::flatten($exception->errors()));
+        }
+
+        return null;
     }
 
     private function latestLockedEnd(): ?string

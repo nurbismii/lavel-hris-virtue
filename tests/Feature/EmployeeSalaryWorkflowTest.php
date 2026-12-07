@@ -41,6 +41,7 @@ class EmployeeSalaryWorkflowTest extends TestCase
         $this->mock(AuditTrailService::class)->shouldReceive('record')->andReturnNull();
         Schema::create('employees', function (Blueprint $table) { $table->softDeletes(); $table->string('deleted_by', 36)->nullable();
             $table->string('nik')->primary(); $table->string('nama_karyawan');
+            $table->date('entry_date')->nullable();
             $table->unsignedBigInteger('work_pattern_id')->nullable();
             $table->unsignedBigInteger('departemen_id')->nullable(); $table->unsignedBigInteger('divisi_id')->nullable();
         });
@@ -63,8 +64,9 @@ class EmployeeSalaryWorkflowTest extends TestCase
         (require database_path('migrations/2026_08_25_000001_create_import_history_items_table.php'))->up();
         (require database_path('migrations/2026_08_25_000002_add_employee_name_to_import_history_items_table.php'))->up();
         (require database_path('migrations/2026_10_31_000001_create_employee_salary_histories_table.php'))->up();
+        (require database_path('migrations/2026_12_06_000001_add_fixed_allowance_components_to_employee_salary_histories.php'))->up();
         (require database_path('migrations/2026_04_30_000001_create_overtime_pay_rules_table.php'))->up();
-        DB::table('employees')->insert(['nik' => '00123', 'nama_karyawan' => 'Karyawan Uji']);
+        DB::table('employees')->insert(['nik' => '00123', 'nama_karyawan' => 'Karyawan Uji', 'entry_date' => '2025-01-01']);
     }
 
     protected function tearDown(): void
@@ -129,6 +131,58 @@ class EmployeeSalaryWorkflowTest extends TestCase
         $this->assertSame(3, $history->failed_count);
         $this->assertSame(0, EmployeeSalaryHistory::count());
         $this->postJson(route('employee-salaries.confirm', $history), ['reviewed' => 1])->assertStatus(409);
+    }
+
+    public function test_detailed_template_keeps_effective_breakdown_on_legacy_revision_and_clears_explicit_zero(): void
+    {
+        $hr = $this->user();
+        $base = ['tunjangan_tetap' => 500000];
+        $history = $this->uploadAndPreview($hr, [$this->row($base + [
+            'uang_makan_per_hari' => 17500, 'tunjangan_pengawas' => 100000, 'tunjangan_transport_pulsa' => 250000,
+        ])], SalaryWorkbookReader::HEADINGS);
+        $this->assertSame('awaiting_confirmation', $history->status);
+        $expected = ['L' => 100000, 'M' => 250000];
+        $this->assertSame($expected, $history->items()->firstOrFail()->payload['fixed_allowance_components']);
+        $this->assertSame(0, EmployeeSalaryHistory::count());
+        $this->postJson(route('employee-salaries.confirm', $history), ['reviewed' => 1])->assertOk();
+        $this->apply($history);
+
+        $legacy = $this->uploadAndPreview($hr, [$this->row($base + ['berlaku_mulai' => '2027-02-01'])]);
+        $this->assertSame($expected, $legacy->items()->firstOrFail()->payload['fixed_allowance_components']);
+        $this->postJson(route('employee-salaries.confirm', $legacy), ['reviewed' => 1])->assertOk();
+        $this->apply($legacy);
+
+        $zero = $this->uploadAndPreview($hr, [$this->row($base + [
+            'berlaku_mulai' => '2027-03-01', 'tunjangan_pengawas' => '   ', 'tunjangan_transport_pulsa' => 0,
+        ])], SalaryWorkbookReader::HEADINGS);
+        $this->postJson(route('employee-salaries.confirm', $zero), ['reviewed' => 1])->assertOk();
+        $this->apply($zero);
+        $salaries = app(EmployeeSalaryService::class);
+        $this->assertSame($expected, $salaries->requireForDate('00123', '2027-01-31')->fixed_allowance_components);
+        $this->assertSame($expected, $salaries->requireForDate('00123', '2027-02-28')->fixed_allowance_components);
+        $this->assertSame(['L' => 100000], $salaries->requireForDate('00123', '2027-03-01')->fixed_allowance_components);
+    }
+
+    public function test_detailed_template_validates_meal_rate_and_checks_fixed_limit_again_at_commit(): void
+    {
+        $hr = $this->user();
+        $base = ['tunjangan_tetap' => 500000];
+        $invalid = $this->uploadAndPreview($hr, [
+            $this->row($base + ['tunjangan_transport_pulsa' => 450000]),
+            $this->row($base + ['berlaku_mulai' => '2027-02-01', 'uang_makan_per_hari' => 17000]),
+        ], SalaryWorkbookReader::HEADINGS);
+        $this->assertSame('validation_failed', $invalid->status);
+        $this->assertSame(2, $invalid->failed_count);
+        $this->assertStringContainsString('Rp 17.500', $invalid->items()->where('row_number', 3)->firstOrFail()->message);
+
+        $valid = $this->uploadAndPreview($hr, [$this->row($base + ['tunjangan_transport_pulsa' => 350000])], SalaryWorkbookReader::HEADINGS);
+        $this->assertSame('awaiting_confirmation', $valid->status);
+        $this->postJson(route('employee-salaries.confirm', $valid), ['reviewed' => 1])->assertOk();
+        DB::table('employees')->where('nik', '00123')->update(['entry_date' => '2023-01-01']);
+        $this->apply($valid);
+        $this->assertSame('failed', $valid->fresh()->status);
+        $this->assertSame(1, $valid->fresh()->failed_count);
+        $this->assertSame(0, EmployeeSalaryHistory::count());
     }
 
     public function test_concurrent_salary_revision_after_preview_is_not_silently_overwritten(): void
@@ -261,6 +315,7 @@ class EmployeeSalaryWorkflowTest extends TestCase
         $reader = new \PhpOffice\PhpSpreadsheet\Reader\Xlsx();
         $info = $reader->listWorksheetInfo($path);
         $this->assertSame(1, $info[0]['totalRows']);
+        $this->assertSame(count(SalaryWorkbookReader::HEADINGS), $info[0]['totalColumns']);
         $chunks = iterator_to_array((new SalaryWorkbookReader())->chunks($path));
         $this->assertSame([[]], $chunks);
     }
@@ -317,14 +372,16 @@ class EmployeeSalaryWorkflowTest extends TestCase
         return $user;
     }
 
-    private function workbook(array $rows): UploadedFile
+    private function workbook(array $rows, array $headings = SalaryWorkbookReader::LEGACY_HEADINGS): UploadedFile
     {
         $book = new Spreadsheet();
         $sheet = $book->getActiveSheet();
-        $sheet->fromArray(SalaryWorkbookReader::HEADINGS, null, 'A1');
+        $sheet->fromArray($headings, null, 'A1');
         foreach ($rows as $i => $row) {
-            foreach (array_values($row) as $j => $value) {
-                $sheet->setCellValueExplicit(chr(65 + $j) . ($i + 2), (string) $value, DataType::TYPE_STRING);
+            foreach ($headings as $j => $field) {
+                if (array_key_exists($field, $row)) {
+                    $sheet->setCellValueExplicit(chr(65 + $j) . ($i + 2), (string) $row[$field], DataType::TYPE_STRING);
+                }
             }
         }
         $path = tempnam(sys_get_temp_dir(), 'salary-test-');
@@ -334,9 +391,9 @@ class EmployeeSalaryWorkflowTest extends TestCase
         return new UploadedFile($path, 'secret-salary.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true);
     }
 
-    private function uploadAndPreview(User $hr, array $rows): ImportHistory
+    private function uploadAndPreview(User $hr, array $rows, array $headings = SalaryWorkbookReader::LEGACY_HEADINGS): ImportHistory
     {
-        $this->actingAs($hr)->postJson(route('employee-salaries.store'), ['file' => $this->workbook($rows)])->assertStatus(202);
+        $this->actingAs($hr)->postJson(route('employee-salaries.store'), ['file' => $this->workbook($rows, $headings)])->assertStatus(202);
         $history = ImportHistory::latest('id')->firstOrFail();
         (new ProcessSalaryImport($history->id))->handle(app(SalaryImportService::class));
         return $history->fresh();

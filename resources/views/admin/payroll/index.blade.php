@@ -8,22 +8,22 @@
         <div class="salary-card-header"><div><h2 id="native-payroll-title">Hitung payroll dari HRIS</h2><p>Daftar karyawan, gaji, presensi, dan insentif roster diambil otomatis. Cut-off mengikuti tanggal 16 bulan lalu sampai 15 bulan payroll.</p></div><span class="badge bg-info">Gross-up</span></div>
         <div class="salary-card-body">
             @if($nativeReady)
-            <form class="payroll-form" data-payroll-submit action="{{ route('payroll.calculate') }}" method="POST">@csrf
+            @if($errors->any())
+                <p class="alert alert-danger" role="alert">{{ $errors->first() }}</p>
+            @endif
+            <form class="payroll-form" action="{{ route('payroll.inputs') }}" method="GET">
                 @php($defaultPeriod = max($latestClosedPeriod, config('payroll.valid_from')))
-                <div><label for="native-employer" class="form-label">Perusahaan</label><select id="native-employer" name="employer_id" class="form-select" required><option value="">Pilih perusahaan</option>@foreach($companies as $company)<option value="{{ $company->id }}" @selected(request()->query('employer_id') == $company->id || $companies->count() === 1)>{{ $company->nama_perusahaan }}</option>@endforeach</select></div>
+                <div><label for="native-employer" class="form-label">Perusahaan</label><select id="native-employer" name="employer_id" class="form-select" required><option value="">Pilih perusahaan</option>@foreach($companies as $company)<option value="{{ $company->id }}" @selected(old('employer_id', request()->query('employer_id')) == $company->id || $companies->count() === 1)>{{ $company->nama_perusahaan }}</option>@endforeach</select></div>
                 <div>
                     <label for="native-period" class="form-label">Periode payroll</label>
                     <input id="native-period" name="period" class="form-control" type="month" min="{{ config('payroll.valid_from') }}" max="{{ config('payroll.valid_through') }}" value="{{ is_string(request()->query('period')) ? request()->query('period') : $defaultPeriod }}" aria-describedby="native-period-help" required>
                     <small id="native-period-help">@if($latestClosedPeriod >= config('payroll.valid_from')) Cut-off sudah selesai hingga {{ \Carbon\Carbon::parse($latestClosedPeriod.'-01')->locale('id')->translatedFormat('F Y') }}. @else Belum ada cut-off yang selesai pada tahun payroll yang tersedia. @endif</small>
                 </div>
-                <div><label for="native-pay-date" class="form-label">Tanggal gajian</label><input id="native-pay-date" name="pay_date" class="form-control" type="date" required></div>
-                <div><label for="native-tax-period" class="form-label">Masa pajak terutang</label><input id="native-tax-period" name="tax_period" class="form-control" type="month" min="{{ config('payroll.valid_from') }}" max="{{ config('payroll.valid_through') }}" value="{{ now()->format('Y-m') }}" required><small>Sesuaikan dengan masa saat penghasilan dibayar atau terutang.</small></div>
-                <div class="payroll-form-wide d-flex flex-wrap gap-2">
-                    <button type="submit" class="btn btn-primary" data-loading="Menyiapkan perhitungan...">Hitung payroll</button>
-                    <button type="button" class="btn btn-outline-primary" data-payroll-prepare="{{ route('payroll.inputs') }}">Siapkan data karyawan</button>
+                <div class="payroll-form-wide">
+                    <button type="submit" class="btn btn-primary">Siapkan data karyawan</button>
                 </div>
             </form>
-            <p class="salary-note mt-3 mb-0">Profil pajak dan BPJS yang sudah dikonfirmasi bisa dipakai lagi. Buka isian karyawan bila ada profil baru, lembur, bonus, potongan, atau perubahan data.</p>
+            <p class="salary-note mt-3 mb-0">Periksa kelengkapan upah dan profil sebelum menghitung. Profil yang masih berlaku dapat dipakai kembali.</p>
             @else
             <p class="mb-0">Penyimpanan payroll HRIS belum disiapkan. Minta admin menerapkan pembaruan database.</p>
             @endif

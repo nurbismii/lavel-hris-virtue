@@ -17,7 +17,10 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Maatwebsite\Excel\Facades\Excel;
+use PhpOffice\PhpSpreadsheet\Cell\Coordinate;
+use PhpOffice\PhpSpreadsheet\Cell\DataValidation;
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
+use PhpOffice\PhpSpreadsheet\Style\Fill;
 use PhpOffice\PhpSpreadsheet\Writer\Xlsx;
 use Throwable;
 
@@ -148,13 +151,47 @@ class EmployeeSalaryController extends Controller
             $book = new Spreadsheet();
             $sheet = $book->getActiveSheet();
             $sheet->setTitle('Pembaruan Gaji');
-            $sheet->fromArray(SalaryWorkbookReader::HEADINGS, null, 'A1');
-            $sheet->getStyle('A1:G1')->getFont()->setBold(true);
+            $headings = SalaryWorkbookReader::HEADINGS;
+            $lastColumn = Coordinate::stringFromColumnIndex(count($headings));
+            $sheet->fromArray($headings, null, 'A1');
+            $sheet->getStyle('A1:' . $lastColumn . '1')->applyFromArray([
+                'font' => ['bold' => true, 'color' => ['rgb' => 'FFFFFF']],
+                'fill' => ['fillType' => Fill::FILL_SOLID, 'startColor' => ['rgb' => '1E3A5F']],
+            ]);
             $sheet->getStyle('A:A')->getNumberFormat()->setFormatCode('@');
-            foreach (range('A', 'G') as $column) {
-                $sheet->getColumnDimension($column)->setWidth($column === 'A' ? 22 : 26);
+            $sheet->getStyle('B:D')->getNumberFormat()->setFormatCode('"Rp" #,##0.00');
+            $sheet->getStyle('H:' . $lastColumn)->getNumberFormat()->setFormatCode('"Rp" #,##0');
+            foreach ($headings as $index => $heading) {
+                $sheet->getColumnDimensionByColumn($index + 1)->setWidth(max(20, strlen($heading) + 5));
             }
-            $sheet->freezePane('A2');
+            $sheet->freezePane('B2');
+
+            $lastRow = (int) config('salary.import.max_rows', 10000) + 1;
+            $mealRate = (int) config('payroll.meal_allowance_per_day');
+            $sheet->getDataValidation('C2')
+                ->setSqref('C2:C' . $lastRow)
+                ->setShowInputMessage(true)
+                ->setPromptTitle('Total tunjangan tetap')
+                ->setPrompt('Masukkan total bulanan yang mencakup semua rincian tetap dan tunjangan masa kerja.');
+            $sheet->getDataValidation('H2')
+                ->setSqref('H2:H' . $lastRow)
+                ->setType(DataValidation::TYPE_WHOLE)
+                ->setOperator(DataValidation::OPERATOR_EQUAL)
+                ->setFormula1((string) $mealRate)
+                ->setAllowBlank(true)
+                ->setShowInputMessage(true)
+                ->setPromptTitle('Uang makan per hari hadir')
+                ->setPrompt("Ketik {$mealRate} atau kosongkan untuk memakai tarif standar.")
+                ->setShowErrorMessage(true)
+                ->setErrorStyle(DataValidation::STYLE_STOP)
+                ->setErrorTitle('Tarif uang makan tidak sesuai')
+                ->setError("Isi angka {$mealRate} atau kosongkan sel.");
+            $sheet->getDataValidation('I2')
+                ->setSqref('I2:' . $lastColumn . $lastRow)
+                ->setShowInputMessage(true)
+                ->setPromptTitle('Rincian tunjangan tetap')
+                ->setPrompt('Isi nominal bulanan yang sudah termasuk dalam total tunjangan tetap. Kosongkan untuk memakai rincian sebelumnya atau isi 0 untuk menghapusnya.');
+
             (new Xlsx($book))->save('php://output');
             $book->disconnectWorksheets();
         }, 'template-pembaruan-gaji.xlsx', ['Cache-Control' => 'private, no-store',

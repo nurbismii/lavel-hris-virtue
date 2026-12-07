@@ -28,7 +28,9 @@
             <tr><td data-label="Baris / karyawan"><strong>#{{ $item->row_number }} · {{ $item->nik }}</strong><small>{{ $item->employee_name }}</small></td>
                 <td data-label="Gaji sebelumnya">{{ isset($row['previous_basic_salary']) ? 'Rp ' . number_format((float) $row['previous_basic_salary'], 0, ',', '.') : 'Belum tersedia' }}</td>
                 <td data-label="Gaji baru">{{ is_numeric($row['gaji_pokok'] ?? null) ? 'Rp ' . number_format((float) $row['gaji_pokok'], 0, ',', '.') : 'Tidak valid' }}</td>
-                <td data-label="Tunjangan tetap / tidak tetap">{{ is_numeric($row['tunjangan_tetap'] ?? null) ? number_format((float) $row['tunjangan_tetap'], 0, ',', '.') : 'Tidak valid' }} / {{ is_numeric($row['tunjangan_tidak_tetap'] ?? null) ? number_format((float) $row['tunjangan_tidak_tetap'], 0, ',', '.') : 'Tidak valid' }}</td>
+                <td data-label="Tunjangan tetap / tidak tetap">{{ is_numeric($row['tunjangan_tetap'] ?? null) ? 'Rp ' . number_format((float) $row['tunjangan_tetap'], 0, ',', '.') : 'Tidak valid' }} / {{ is_numeric($row['tunjangan_tidak_tetap'] ?? null) ? 'Rp ' . number_format((float) $row['tunjangan_tidak_tetap'], 0, ',', '.') : 'Tidak valid' }}
+                    @include('admin.employee-salaries.fixed-allowance-details', ['fixedAllowances' => $row['fixed_allowance_components'] ?? []])
+                </td>
                 <td data-label="Berlaku mulai">{{ $row['berlaku_mulai'] ?? '-' }}</td>
                 <td data-label="Keputusan / hasil">{{ $row['alasan'] ?? '-' }}<small>{{ $row['referensi'] ?? '-' }}</small><small class="{{ $item->category === 'failed' ? 'text-danger' : 'text-muted' }}">{{ $item->message }}</small></td></tr>
             @empty

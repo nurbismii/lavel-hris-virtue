@@ -98,8 +98,9 @@ class PayrollHrisSource
         $nik = $employee->nik;
         $month = CarbonImmutable::parse($settings['period'].'-01');
         $monthEnd = $month->endOfMonth();
+        $resignationDate = $employee->resignationDateForPayroll();
         if (!$employee->entry_date || $employee->entry_date->toDateString() > $month->toDateString()
-            || ($employee->tgl_resign && $employee->tgl_resign->toDateString() < $monthEnd->toDateString())) {
+            || ($resignationDate && $resignationDate->toDateString() < $monthEnd->toDateString())) {
             $this->invalid('Upah HRIS otomatis memerlukan bulan kerja penuh dan tanggal masuk yang valid. Gunakan sumber Excel untuk prorata.');
         }
         $salary = $data['salaries']['start:'.$nik] ?? null;
@@ -124,7 +125,6 @@ class PayrollHrisSource
         $years = $parts['tenure_years'];
         $tenure = $parts['tenure_allowance'];
         $basic = (int) round((float) $salary->basic_salary);
-        $fixed = $parts['other_fixed_allowance'];
         $attendance = $data['attendance']->get($nik, collect())->groupBy(fn (Presensi $row) => $row->tanggal->toDateString());
         $present = [];
         foreach ($attendance as $date => $records) {
@@ -143,13 +143,14 @@ class PayrollHrisSource
         $incentive = $this->incentiveDates($data, $nik, $settings);
         $overtime = $manualOvertime === null ? $this->overtimeLines($data, $employee, $attendance, $minutes) : [];
         $columns['H'] = count($present);
-        $columns['J'] = $basic + $fixed;
-        $columns['K'] = 17500 * count($present);
+        $columns['J'] = $basic + $parts['remaining_fixed_allowance'];
+        $columns['K'] = (int) config('payroll.meal_allowance_per_day') * $columns['H'];
         $columns['N'] = $tenure;
         $columns['P'] = $manualOvertime ?? array_sum(array_column($overtime, 'amount'));
         $columns['X'] = (int) round((float) $salary->basic_salary * count($incentive) / 30);
 
-        return ['salary_history_id'=>$salary->id, 'basic_salary'=>$basic, 'other_fixed_allowance'=>$fixed,
+        return ['salary_history_id'=>$salary->id, 'basic_salary'=>$basic, 'other_fixed_allowance'=>$parts['other_fixed_allowance'],
+            'remaining_fixed_allowance'=>$parts['remaining_fixed_allowance'], 'fixed_allowance_components'=>$parts['fixed_allowance_components'],
             'tenure_years'=>$years, 'meal_attendance'=>$present, 'roster_incentive'=>$incentive, 'overtime'=>$overtime];
     }
 

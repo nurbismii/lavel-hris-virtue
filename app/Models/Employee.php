@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use Carbon\CarbonInterface;
 use Illuminate\Database\Eloquent\Model;
 
 class Employee extends Model
@@ -23,6 +24,18 @@ class Employee extends Model
         'tanggal_menikah' => 'datetime',
         'work_pattern_start_date' => 'datetime',
     ];
+
+    public function resignationDateForPayroll(): ?CarbonInterface
+    {
+        $resignationDate = $this->tgl_resign;
+        $entryDate = $this->entry_date;
+        if ($resignationDate && $entryDate && strtoupper(trim((string) $this->status_resign, ' ')) === 'AKTIF'
+            && $resignationDate->lt($entryDate)) {
+            return null;
+        }
+
+        return $resignationDate;
+    }
 
     public function getDocumentPhotoUrlAttribute(): ?string
     {

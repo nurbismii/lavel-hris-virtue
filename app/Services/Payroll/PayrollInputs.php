@@ -52,7 +52,10 @@ class PayrollInputs
         return Employee::whereHas('departemen', fn ($q) => $q->where('perusahaan_id', $employer))
             ->whereNotNull('status_resign')
             ->where(fn ($q) => $q->whereNull('entry_date')->orWhere('entry_date', '<=', $start->endOfMonth()))
-            ->where(fn ($q) => $q->whereNull('tgl_resign')->orWhere('tgl_resign', '>=', $start))
+            ->where(fn ($q) => $q->whereNull('tgl_resign')
+                ->orWhere('tgl_resign', '>=', $start)
+                ->orWhere(fn ($active) => $active->whereRaw('UPPER(TRIM(status_resign)) = ?', ['AKTIF'])
+                    ->whereColumn('tgl_resign', '<', 'entry_date')))
             ->whereNotExists(PayrollEntry::query()->selectRaw('1')->where('employer_id', $employer)
                 ->where('period', $period)->whereColumn('employee_nik', 'employees.nik')->toBase());
     }
@@ -140,7 +143,7 @@ class PayrollInputs
                 $salary = $this->salary->forDate($nik, $period.'-01');
                 if (!$salary) { $this->invalid('Riwayat Upah harus tersedia sebelum merinci tunjangan tetap.'); }
                 $parts = $this->salary->payrollFixedAllowance($salary, $employee, $period);
-                $components->assertFixedBreakdown($effective, $parts['other_fixed_allowance']);
+                $components->assertFixedBreakdown($effective, $parts['remaining_fixed_allowance']);
             }
             if ($record['current'] && Arr::sortRecursive($record['current']->data) === Arr::sortRecursive($data)) { return; }
             PayrollInput::create(['employer_id'=>$employer, 'employee_nik'=>$nik, 'period'=>$period, 'data'=>$data, 'created_by'=>$actor]);
