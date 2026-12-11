@@ -21,7 +21,7 @@
         <header>
             <p>V-People · Hubungan Industrial</p>
             <h1>PERHITUNGAN PESANGON / KOMPENSASI</h1>
-            <p>Pengajuan #{{ $entry->id }} · Batch #{{ $history->id }} · Pasal {{ $entry->article }}</p>
+            <p>Pengajuan #{{ $entry->id }} · Batch #{{ $history->id }} · Pasal {{ $result['article'] ?? $entry->article }}</p>
         </header>
         <div class="print-columns">
             <dl>

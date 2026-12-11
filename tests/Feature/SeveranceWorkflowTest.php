@@ -76,7 +76,7 @@ class SeveranceWorkflowTest extends TestCase
 
     public function test_full_workflow_locks_salary_requires_leave_and_exports_single_and_batch_only_after_final_approval(): void
     {
-        $batch = $this->upload();
+        $batch = $this->upload(terminationDate: '2026-10-27');
         $this->runFile($batch);
         $entry = SeveranceRequest::firstOrFail();
         $this->assertSame('completed', $batch->fresh()->status);
@@ -112,8 +112,11 @@ class SeveranceWorkflowTest extends TestCase
         $this->assertSame('approved', $entry->fresh()->status);
         $snapshot = $entry->fresh()->calculation;
         $this->assertSame('Pesangon', $snapshot['lines'][0]['label']);
+        $this->assertSame(config('severance.rules_version'), $snapshot['rules_version']);
         $this->assertArrayNotHasKey('total_label', $snapshot);
         $this->assertSame(hash('sha256', json_encode($snapshot)), $entry->fresh()->calculation_hash);
+        // Simulate reading an archived calculation after its date starts using the new rules.
+        config(['severance.effective_from' => '2026-10-01']);
         $legacyExport = ImportHistory::create(['import_id' => 'legacy-severance-export', 'module' => 'severance_export',
             'import_type' => ImportHistory::TYPE_SEVERANCE_EXPORT, 'source' => 'hris', 'status' => 'completed',
             'created_by' => $this->staff->id,
@@ -211,7 +214,7 @@ class SeveranceWorkflowTest extends TestCase
         $entry->refresh(); $this->assertSame('draft', $entry->status); $this->assertNull($entry->salary_snapshot);
         $this->assertNull($entry->payroll_approved_by);
         $this->actingAs($this->staff)->postJson(route('severance.update', $entry), ['revision' => $entry->revision,
-            'article' => '56', 'reason' => 'Pensiun sintetis', 'calculation_start' => '2016-11-16', 'termination_date' => '2026-11-15', 'return_fare' => 0])->assertOk();
+            'article' => '247', 'reason' => 'Pensiun sintetis', 'calculation_start' => '2016-11-16', 'termination_date' => '2026-11-15', 'return_fare' => 0])->assertOk();
         $this->postJson(route('severance.submit', $batch))->assertOk();
         $this->actingAs($this->hi)->postJson(route('severance.hi', $entry), ['revision' => $oldRevision, 'intent' => 'preview', 'leave_days' => 0])->assertStatus(409);
         $this->assertSame('payroll_review', $entry->fresh()->status);
@@ -233,7 +236,7 @@ class SeveranceWorkflowTest extends TestCase
     public function test_original_template_with_blank_formatted_far_rows_is_read_without_trusting_uploaded_salary_or_leave(): void
     {
         $file = $this->workbook(true);
-        $batch = $this->upload($file); $this->runFile($batch);
+        $batch = $this->upload($file, '2026-10-27'); $this->runFile($batch);
         $this->assertSame('completed', $batch->fresh()->status);
         $this->assertSame(1, $batch->fresh()->total_rows);
         $entry = SeveranceRequest::firstOrFail();
@@ -347,6 +350,37 @@ class SeveranceWorkflowTest extends TestCase
         Queue::assertPushed(ProcessSeveranceFile::class, 2);
     }
 
+    public function test_post_cutoff_draft_requires_a_valid_article_and_pkwt_uses_the_reviewed_contract_period(): void
+    {
+        $batch = $this->upload(terminationDate: '2026-10-28');
+        $this->runFile($batch);
+        $entry = SeveranceRequest::firstOrFail();
+        $entry->update(['article' => '40']);
+        $this->postJson(route('severance.submit', $batch))->assertUnprocessable();
+        $this->assertSame('draft', $entry->fresh()->status);
+
+        $data = ['revision' => $entry->revision, 'reason' => 'PKWT berakhir',
+            'calculation_start' => '2026-09-14', 'termination_date' => '2026-10-28', 'return_fare' => 0];
+        $this->postJson(route('severance.update', $entry), $data + ['article' => '52(2)'])->assertUnprocessable();
+        $this->postJson(route('severance.update', $entry), $data + ['article' => '88'])->assertOk();
+        $this->postJson(route('severance.submit', $batch))->assertOk();
+        $entry->refresh();
+        $this->assertSame('88', $entry->article);
+        $this->assertSame('payroll_review', $entry->status);
+        $source = app(SeveranceSalarySource::class)->resolve($entry);
+        $this->actingAs($this->payroll)->postJson(route('severance.payroll', $entry), [
+            'revision' => $entry->revision, 'source_hash' => $source['hash'], 'reviewed' => 1,
+        ])->assertOk();
+
+        $result = $this->actingAs($this->hi)->postJson(route('severance.hi', $entry), [
+            'revision' => $entry->fresh()->revision, 'intent' => 'preview', 'leave_days' => 0,
+        ])->assertOk()->json('data.calculation');
+        $this->assertSame('88', $result['article']);
+        $this->assertSame('B. TOTAL', $result['total_label']);
+        $this->assertSame(['compensation'], array_column($result['lines'], 'code'));
+        $this->assertEquals(593548.39, $result['total']);
+    }
+
     public function test_super_admin_can_complete_own_application_with_both_approvals_and_mandatory_leave(): void
     {
         $admin = $this->actor('owner-admin', [], 'Super Admin');
@@ -369,10 +403,14 @@ class SeveranceWorkflowTest extends TestCase
         $data = ['revision' => $entry->revision, 'intent' => 'preview'];
         $this->postJson(route('severance.hi', $entry), $data)->assertUnprocessable()->assertJsonValidationErrors('leave_days');
         $data['leave_days'] = 12;
+        $data['other_rights'] = 250000;
         $preview = $this->postJson(route('severance.hi', $entry), $data)->assertOk()->json('data');
+        $this->assertSame('244', $preview['calculation']['article']);
+        $this->assertEquals(250000, array_column($preview['calculation']['lines'], 'amount', 'code')['other_rights']);
         $data['intent'] = 'approve'; $data['preview_hash'] = $preview['preview_hash'];
         $this->postJson(route('severance.hi', $entry), $data)->assertUnprocessable()->assertJsonValidationErrors('reviewed');
         $data['reviewed'] = 1;
+        $this->postJson(route('severance.hi', $entry), array_replace($data, ['other_rights' => 0]))->assertStatus(409);
         $this->postJson(route('severance.hi', $entry), $data)->assertOk();
         $this->postJson(route('severance.hi', $entry), $data)->assertStatus(409);
         $entry->refresh();
@@ -381,10 +419,21 @@ class SeveranceWorkflowTest extends TestCase
         $this->assertSame($admin->id, $entry->payroll_approved_by);
         $this->assertSame($admin->id, $entry->hi_approved_by);
         $this->assertCount(2, $entry->decisions);
-        $this->assertEquals(42750000, $entry->calculation['total']);
+        $this->assertEquals(64600000, $entry->calculation['total']);
+        $this->assertSame(config('severance.current_rules_version'), $entry->calculation['rules_version']);
         $this->get(route('severance.show', $entry))->assertOk()->assertSee('Cetak / simpan PDF')->assertSee('Export Excel');
-        $this->get(route('severance.print', ['history' => $batch, 'ids' => [$entry->id]]))->assertOk();
+        $this->get(route('severance.print', ['history' => $batch, 'ids' => [$entry->id]]))->assertOk()
+            ->assertSee('244')->assertSee('64.600.000,00');
         $this->postJson(route('severance.export', $batch), ['ids' => [$entry->id]])->assertAccepted();
+        $export = ImportHistory::where('module', 'severance_export')->firstOrFail();
+        $this->runFile($export);
+        $response = $this->get(route('severance.download', $export))->assertOk();
+        $book = IOFactory::load($response->baseResponse->getFile()->getPathname());
+        $summary = $book->getSheetByName('PENGAJUAN');
+        $this->assertSame('244', $summary->getCell('R8')->getValue());
+        $this->assertEquals(64600000, $summary->getCell('Z8')->getValue());
+        $this->assertEquals(250000, $summary->getCell('AF8')->getValue());
+        $book->disconnectWorksheets();
         $this->postJson(route('severance.update', $entry), ['revision' => $entry->revision,
             'article' => '50', 'reason' => 'Ubah setelah final', 'calculation_start' => '2016-11-16',
             'termination_date' => '2026-11-15', 'return_fare' => 0])->assertStatus(409);
@@ -485,10 +534,10 @@ class SeveranceWorkflowTest extends TestCase
         return new UploadedFile($path, 'pengajuan.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true);
     }
 
-    private function upload(?UploadedFile $file = null): ImportHistory
+    private function upload(?UploadedFile $file = null, string $terminationDate = '2026-11-15'): ImportHistory
     {
         $this->actingAs($this->staff)->postJson(route('severance.store'), ['file' => $file ?: $this->workbook(),
-            'title' => 'Batch sintetis', 'termination_date' => '2026-11-15'])->assertAccepted();
+            'title' => 'Batch sintetis', 'termination_date' => $terminationDate])->assertAccepted();
         return ImportHistory::where('module', 'severance')->firstOrFail();
     }
 

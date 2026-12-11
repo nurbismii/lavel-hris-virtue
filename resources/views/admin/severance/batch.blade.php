@@ -35,7 +35,7 @@
             <div class="salary-card-header">
                 <div>
                     <h2>Daftar pengajuan</h2>
-                    <p>Upah terisi saat Payroll menyetujui. Sisa cuti diisi Supervisor HI; nilai 0 tetap harus dikonfirmasi.</p>
+                    <p>Upah terisi saat Payroll menyetujui. Supervisor HI mengisi sisa cuti bila diminta, termasuk jika nilainya 0.</p>
                 </div><a class="btn btn-light btn-sm" href="{{ route('severance.batch', $history) }}">Semua status</a>
             </div>
             <form data-severance-form action="{{ route('severance.export', $history) }}" method="POST">@csrf
@@ -57,7 +57,7 @@
                             @forelse($entries as $entry)<tr>
                             @if($canManage)<td data-label="Pilih">@if($entry->status === 'approved')<input class="form-check-input" type="checkbox" name="ids[]" value="{{ $entry->id }}" aria-label="Pilih {{ $entry->employee_name }} untuk cetak atau export">@else<span aria-label="Belum dapat dipilih">—</span>@endif</td>@endif
                                 <td data-label="Karyawan / tanggal"><strong>{{ $entry->employee_name }}</strong><small>{{ $entry->employee_nik }}</small><small>Akhir kerja {{ $entry->termination_date->format('d M Y') }}</small></td>
-                                <td data-label="Pasal">{{ $entry->article ?? 'Belum diisi' }}</td>
+                                <td data-label="Pasal">{{ $entry->calculation['article'] ?? $entry->article ?? 'Belum diisi' }}</td>
                                 <td data-label="Status"><span class="severance-badge severance-badge--{{ $entry->status }}">{{ \App\Models\SeveranceRequest::statuses()[$entry->status] }}</span></td>
                                 <td data-label="Upah disetujui">@if($entry->salary_snapshot)Rp {{ number_format($entry->salary_snapshot['basic_salary'] + $entry->salary_snapshot['tenure_allowance'] + $entry->salary_snapshot['position_allowance'], 2, ',', '.') }}<small>V Payslip FULL {{ $entry->salary_snapshot['period'] }}</small>@else<span class="salary-note">Menunggu Comben</span>@endif</td>
                                 <td data-label="Hasil bruto">@if($entry->status === 'approved')<strong>Rp {{ number_format($entry->calculation['total'], 2, ',', '.') }}</strong>@else<span class="salary-note">Menunggu Supervisor HI</span>@endif</td>

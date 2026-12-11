@@ -14,7 +14,7 @@
         <ol class="severance-steps" aria-label="Alur pengajuan">
             <li><b>1</b> Staf HI mengajukan</li>
             <li><b>2</b> Supervisor Payroll memeriksa upah FULL</li>
-            <li><b>3</b> Supervisor HI mengisi cuti dan menyetujui</li>
+            <li><b>3</b> Supervisor HI memeriksa hak dan menyetujui</li>
             <li><b>4</b> Staf HI mencetak / export</li>
         </ol>
         @if(!$ready)
@@ -25,7 +25,7 @@
             <div class="salary-card-header">
                 <div>
                     <h2 id="upload-title">Pengajuan baru</h2>
-                    <p>Gunakan file pengajuan lama atau template ini. Nominal gaji dan cuti dalam unggahan tidak digunakan sebagai persetujuan.</p>
+                    <p>Untuk tanggal akhir kerja mulai 28 Oktober 2026, isi pasal UU 27/2026 atau pilih pasalnya setelah impor.</p>
                 </div><a class="btn btn-light" href="{{ route('severance.template') }}">Unduh template</a>
             </div>
             <div class="salary-card-body">

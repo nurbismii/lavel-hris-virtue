@@ -8,6 +8,7 @@ use App\Http\Requests\Severance\UploadSeveranceRequest;
 use App\Models\Employee;
 use App\Models\ImportHistory;
 use App\Models\SeveranceRequest;
+use App\Services\Severance\SeveranceCalculator;
 use App\Services\Severance\SeveranceExport;
 use App\Services\Severance\SeveranceSalarySource;
 use App\Services\Severance\SeveranceService;
@@ -63,7 +64,7 @@ class SeveranceController extends Controller
         ])->header('Cache-Control', 'private, no-store');
     }
 
-    public function show(Request $request, SeveranceRequest $entry, SeveranceService $service, SeveranceSalarySource $source)
+    public function show(Request $request, SeveranceRequest $entry, SeveranceService $service, SeveranceSalarySource $source, SeveranceCalculator $calculator)
     {
         $service->authorizeEntry($request->user(), $entry);
         $employee = Employee::withTrashed()->with(['departemen:id,departemen', 'divisi:id,nama_divisi'])
@@ -76,14 +77,26 @@ class SeveranceController extends Controller
         $canEdit = $canManage && $entry->status === 'draft';
         $canPayroll = $entry->status === 'payroll_review' && $entry->canApprovePayroll($request->user());
         $canHi = $entry->status === 'hi_review' && $entry->canApproveHi($request->user());
-        if ($canPayroll) {
+        $terminationDate = $entry->termination_date->format('Y-m-d');
+        $article = $entry->article ? $calculator->resolveArticle($entry->article, $terminationDate) : null;
+        $currentRules = $entry->calculation
+            ? $entry->calculation['rules_version'] === config('severance.current_rules_version')
+            : $calculator->usesCurrentRules($terminationDate);
+        $selectedArticle = $entry->calculation['article'] ?? $article ?? $entry->article;
+        $needsArticleReview = !$entry->calculation && $entry->article && $article === null;
+        $isSeparation = $currentRules && !empty(config('severance.current_articles')[$selectedArticle]['separation']);
+        $isCompensation = in_array((string) $selectedArticle, ['16', '88'], true);
+        if ($canPayroll && !$needsArticleReview) {
             try {
                 $salary = $source->resolve($entry);
             } catch (ValidationException $exception) {
                 $sourceError = collect($exception->errors())->flatten()->first();
             }
         }
-        return response()->view('admin.severance.show', compact('entry', 'employee', 'tenure', 'salary', 'sourceError', 'canPayroll', 'canHi', 'canManage', 'canEdit'))
+        return response()->view('admin.severance.show', compact(
+            'entry', 'employee', 'tenure', 'salary', 'sourceError', 'canPayroll', 'canHi', 'canManage', 'canEdit',
+            'currentRules', 'selectedArticle', 'needsArticleReview', 'isSeparation', 'isCompensation'
+        ))
             ->header('Cache-Control', 'private, no-store');
     }
 

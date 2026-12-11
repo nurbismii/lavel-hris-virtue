@@ -14,7 +14,6 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Str;
-use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 use Throwable;
 
@@ -100,6 +99,7 @@ class SeveranceService
             $this->invalid('File sumber tidak tersedia. Unggah ulang file pengajuan.');
         }
         $batch->items()->delete();
+        $calculator = app(SeveranceCalculator::class);
         $total = 0;
         $failed = 0;
         foreach (app(SeveranceWorkbook::class)->chunks($path) as $rows) {
@@ -116,15 +116,16 @@ class SeveranceService
                     Validator::make($row, [
                         'nik' => ['required', 'string', 'max:100'],
                         'reason' => ['nullable', 'string', 'max:2000'],
-                        'article' => ['nullable', Rule::in(array_keys(config('severance.articles')))],
                         'return_fare' => ['nullable', 'numeric', 'min:0', 'max:999999999', 'regex:/^\d+(\.\d{1,2})?$/']
                     ])->validate();
+                    $date = $batch->summary['termination_date'];
+                    $article = $row['article'] === '' ? null : $calculator->requireArticle($row['article'], $date);
                     $employee = $employees->get($row['nik']);
-                    if (!$employee || !$employee->entry_date || $employee->entry_date->format('Y-m-d') > $batch->summary['termination_date']) {
+                    if (!$employee || !$employee->entry_date || $employee->entry_date->format('Y-m-d') > $date) {
                         $this->invalid('NIK/tanggal masuk tidak ditemukan atau tanggal masuk melewati akhir kerja. Perbaiki data HRIS atau tanggal batch.');
                     }
-                    DB::transaction(function () use ($batch, $number, $row, $employee) {
-                        $existing = SeveranceRequest::where('employee_nik', $row['nik'])->where('termination_date', $batch->summary['termination_date'])->first();
+                    DB::transaction(function () use ($batch, $number, $row, $employee, $article, $date) {
+                        $existing = SeveranceRequest::where('employee_nik', $row['nik'])->where('termination_date', $date)->first();
                         if ($existing && ((int) $existing->import_history_id !== (int) $batch->id || (int) $existing->row_number !== $number)) {
                             $this->invalid('Sudah ada pengajuan untuk NIK dan tanggal akhir kerja ini. Lanjutkan pengajuan sebelumnya.');
                         }
@@ -134,8 +135,8 @@ class SeveranceService
                             'source_metadata' => $row['metadata'],
                             'entry_date' => $employee->entry_date->format('Y-m-d'),
                             'calculation_start' => $employee->entry_date->format('Y-m-d'),
-                            'termination_date' => $batch->summary['termination_date'],
-                            'article' => $row['article'] ?: null,
+                            'termination_date' => $date,
+                            'article' => $article,
                             'reason' => $row['reason'] ?: null,
                             'return_fare' => $row['return_fare'] === '' ? 0 : $row['return_fare'],
                             'created_by' => $batch->created_by,
@@ -172,6 +173,7 @@ class SeveranceService
             if (SeveranceRequest::where('employee_nik', $entry->employee_nik)->where('termination_date', $data['termination_date'])->where('id', '!=', $entry->id)->exists()) {
                 $this->invalid('Pengajuan untuk NIK dan tanggal akhir kerja tersebut sudah ada.');
             }
+            $data['article'] = app(SeveranceCalculator::class)->requireArticle((string) $data['article'], $data['termination_date']);
             $entry->fill(array_intersect_key($data, array_flip(['article', 'reason', 'calculation_start', 'termination_date', 'return_fare'])));
             $this->record($entry, $actor, 'edited');
         });
@@ -183,11 +185,16 @@ class SeveranceService
         abort_unless($this->canManage($actor, $batch->created_by), 403);
         abort_unless(in_array($batch->status, ['completed', 'completed_with_errors'], true), 409, 'Tunggu impor selesai.');
         return DB::transaction(function () use ($batch, $actor) {
-            $drafts = SeveranceRequest::where('import_history_id', $batch->id)->where('status', 'draft')->lockForUpdate()->get(['id', 'article', 'reason']);
-            if ($drafts->contains(function ($entry) {
-                return !$entry->article || !trim((string) $entry->reason);
-            })) {
-                $this->invalid('Lengkapi pasal dan alasan seluruh draf sebelum mengirim ke Supervisor Payroll.');
+            $drafts = SeveranceRequest::where('import_history_id', $batch->id)->where('status', 'draft')->lockForUpdate()
+                ->get(['id', 'article', 'reason', 'termination_date']);
+            $calculator = app(SeveranceCalculator::class);
+            foreach ($drafts as $entry) {
+                if (!$entry->article || !trim((string) $entry->reason)) {
+                    $this->invalid('Lengkapi pasal dan alasan seluruh draf sebelum mengirim ke Supervisor Payroll.');
+                }
+                if (!$calculator->resolveArticle($entry->article, $entry->termination_date->format('Y-m-d'))) {
+                    $this->invalid('Periksa alasan dan pilih pasal yang sesuai dengan tanggal akhir kerja pada pengajuan #' . $entry->id . '.');
+                }
             }
             $count = SeveranceRequest::whereIn('id', $drafts->pluck('id'))->update(['status' => 'payroll_review', 'revision' => DB::raw('revision + 1'), 'updated_at' => now()]);
             if ($count) {
@@ -202,6 +209,7 @@ class SeveranceService
         $this->authorizeEntry($actor, $entry);
         abort_unless($entry->canApprovePayroll($actor), 403, 'Supervisor Payroll harus berbeda dari pembuat pengajuan.');
         abort_unless($entry->status === 'payroll_review', 409, 'Tahap pengajuan sudah berubah. Muat ulang halaman.');
+        app(SeveranceCalculator::class)->requireArticle((string) $entry->article, $entry->termination_date->format('Y-m-d'));
         $salary = app(SeveranceSalarySource::class)->resolve($entry);
         abort_unless(hash_equals($salary['hash'], $data['source_hash']), 409, 'Data V Payslip berubah. Muat ulang dan periksa kembali nominalnya.');
         DB::transaction(function () use ($entry, $actor, $data, $salary) {
@@ -231,6 +239,8 @@ class SeveranceService
                 'salary' => $entry->salary_snapshot,
                 'return_fare' => $entry->return_fare,
                 'leave_days' => $data['leave_days'],
+                'other_rights' => $data['other_rights'] ?? 0,
+                'separation_policy_amount' => $data['separation_policy_amount'] ?? 0,
             ]);
             $hash = hash('sha256', json_encode([$entry->id, $entry->revision, $result]));
             if ($data['intent'] === 'approve') {

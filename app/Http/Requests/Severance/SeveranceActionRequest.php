@@ -17,7 +17,7 @@ class SeveranceActionRequest extends FormRequest
         $rules = ['revision' => ['required', 'integer', 'min:1']];
         if ($this->routeIs('severance.update')) {
             $rules += [
-                'article' => ['required', Rule::in(array_keys(config('severance.articles')))],
+                'article' => ['required', 'regex:/^\d{1,3}(?:\(\d\))?$/D'],
                 'reason' => ['required', 'string', 'max:2000'],
                 'calculation_start' => ['required', 'date_format:Y-m-d', 'before_or_equal:termination_date'],
                 'termination_date' => ['required', 'date_format:Y-m-d'],
@@ -26,9 +26,12 @@ class SeveranceActionRequest extends FormRequest
         } elseif ($this->routeIs('severance.payroll')) {
             $rules += ['source_hash' => ['required', 'string', 'size:64'], 'reviewed' => ['accepted']];
         } elseif ($this->routeIs('severance.hi')) {
+            $optionalMoney = ['nullable', 'numeric', 'min:0', 'max:9999999999.99', 'regex:/^\d{1,10}(\.\d{1,2})?$/D'];
             $rules += [
                 'intent' => ['required', Rule::in(['preview', 'approve'])],
                 'leave_days' => ['required', 'numeric', 'min:0', 'max:366', 'regex:/^\d+(\.\d{1,2})?$/'],
+                'other_rights' => $optionalMoney,
+                'separation_policy_amount' => $optionalMoney,
                 'reviewed' => ['required_if:intent,approve', 'accepted_if:intent,approve'],
                 'preview_hash' => ['required_if:intent,approve', 'nullable', 'string', 'size:64']
             ];
@@ -47,6 +50,8 @@ class SeveranceActionRequest extends FormRequest
             'termination_date' => 'tanggal akhir kerja',
             'return_fare' => 'ongkos pulang',
             'leave_days' => 'sisa cuti',
+            'other_rights' => 'penggantian hak lainnya',
+            'separation_policy_amount' => 'uang pisah sesuai ketentuan perusahaan',
             'reviewed' => 'konfirmasi pemeriksaan',
             'note' => 'alasan pengembalian'
         ];

@@ -16,7 +16,17 @@ $actor = auth()->user();
         <section class="salary-card severance-next-step" aria-labelledby="next-step-title">
             <div class="salary-card-body">
                 <h2 id="next-step-title">Langkah berikutnya</h2>
-                @if($entry->status === 'draft')
+                @if($needsArticleReview && $entry->status !== 'approved')
+                    @if($canEdit)
+                        <p>Periksa pasal yang sesuai dengan tanggal dan alasan berakhirnya hubungan kerja, lalu simpan draf.</p>
+                        <a class="btn btn-primary" href="#severance-basis" data-action-loading-ignore>Periksa dasar pengajuan</a>
+                    @elseif($canPayroll || $canHi)
+                        <p>Kembalikan pengajuan agar staf HI meninjau dasar perhitungannya.</p>
+                        <a class="btn btn-outline-danger" href="#severance-revision" data-action-loading-ignore>Kembalikan untuk revisi</a>
+                    @else
+                        <p>Dasar perhitungan perlu ditinjau oleh staf HI.</p>
+                    @endif
+                @elseif($entry->status === 'draft')
                     @if($canEdit)
                         <p>Lengkapi dan simpan draf di bawah, lalu buka batch untuk mengirim draf ke Supervisor Comben/Payroll.</p>
                         <a class="btn btn-primary" href="{{ route('severance.batch', $entry->import_history_id) }}">Buka batch dan kirim draf</a>
@@ -40,8 +50,13 @@ $actor = auth()->user();
                     @endif
                 @elseif($entry->status === 'hi_review')
                     @if($canHi)
-                        <p>Isi sisa cuti secara manual, tampilkan pratinjau, lalu periksa dan setujui hasil perhitungan untuk membuka hasil kepada staf HI.</p>
-                        <a class="btn btn-primary" href="#hi-approval" data-action-loading-ignore>Isi cuti dan periksa hasil</a>
+                        @if($currentRules && $isCompensation)
+                            <p>Periksa periode kontrak, tampilkan pratinjau, lalu setujui hasil kompensasi untuk membuka hasil kepada staf HI.</p>
+                            <a class="btn btn-primary" href="#hi-approval" data-action-loading-ignore>Periksa kompensasi</a>
+                        @else
+                            <p>Isi sisa cuti secara manual, tampilkan pratinjau, lalu periksa dan setujui hasil perhitungan untuk membuka hasil kepada staf HI.</p>
+                            <a class="btn btn-primary" href="#hi-approval" data-action-loading-ignore>Isi cuti dan periksa hasil</a>
+                        @endif
                     @elseif((string) $entry->created_by === (string) $actor->id)
                         <p>Anda adalah pembuat pengajuan ini. Persetujuan akhir harus dilakukan oleh akun Supervisor HI yang berbeda dari pembuat dan penyetuju Payroll.</p>
                         <p>Masuk dengan akun Supervisor HI untuk mengisi sisa cuti dan menyetujui hasil perhitungan.</p>
@@ -57,20 +72,42 @@ $actor = auth()->user();
                 @endif
             </div>
         </section>
-        <section class="salary-card">
+        <section class="salary-card" id="severance-basis">
             <div class="salary-card-header">
                 <div>
                     <h2>Dasar pengajuan</h2>
-                    <p>Tanggal masuk HRIS: {{ $entry->entry_date->format('d M Y') }}. Untuk pasal 16, gunakan awal kontrak/periode yang belum dibayarkan kompensasinya.</p>
+                    <p>Tanggal masuk HRIS {{ $entry->entry_date->format('d M Y') }}. Untuk kompensasi PKWT, gunakan tanggal mulai kontrak atau perpanjangan yang kompensasinya belum dibayar.</p>
                 </div>
             </div>
             <div class="salary-card-body">
-                @if($canEdit)<form class="severance-form" data-severance-form action="{{ route('severance.update', $entry) }}" method="POST">@csrf<input type="hidden" name="revision" value="{{ $entry->revision }}">@else<div class="severance-form">@endif
-                        <div><label for="article" class="form-label">Pasal yang dipilih staf HI</label><select id="article" name="article" class="form-select" required @disabled(!$canEdit)>
-                                <option value="">Pilih pasal</option>@foreach(config('severance.articles') as $value => $label)<option value="{{ $value }}" @selected((string) $entry->article === (string) $value)>{{ $label }}</option>@endforeach
-                            </select></div>
-                        <div><label for="start-date" class="form-label">Awal perhitungan</label><input id="start-date" type="date" name="calculation_start" class="form-control" min="{{ $entry->entry_date->format('Y-m-d') }}" value="{{ $entry->calculation_start->format('Y-m-d') }}" required @readonly(!$canEdit)></div>
+                @if($needsArticleReview && $entry->status !== 'approved')
+                    <p class="alert alert-warning" role="status">Pasal {{ $entry->article }} perlu ditinjau untuk tanggal akhir kerja ini. {{ $canEdit ? 'Pilih pasal yang sesuai dengan alasan berakhirnya hubungan kerja, lalu simpan draf.' : 'Kembalikan pengajuan ke staf HI untuk meninjau dasar perhitungannya.' }}</p>
+                @endif
+                @if($canEdit)<form class="severance-form" data-severance-form data-article-cutoff="{{ config('severance.effective_from') }}" action="{{ route('severance.update', $entry) }}" method="POST">@csrf<input type="hidden" name="revision" value="{{ $entry->revision }}">@else<div class="severance-form">@endif
                         <div><label for="end-date" class="form-label">Tanggal akhir kerja (termasuk hari terakhir)</label><input id="end-date" type="date" name="termination_date" class="form-control" value="{{ $entry->termination_date->format('Y-m-d') }}" required @readonly(!$canEdit)></div>
+                        <div>
+                            <label for="article" class="form-label">Pasal yang dipilih staf HI</label>
+                            @if($canEdit)
+                                <select id="article" name="article" class="form-select" required aria-describedby="article-help">
+                                    <option value="">Pilih pasal</option>
+                                    <optgroup label="UU 27/2026" data-regime="current" @disabled(!$currentRules) @if(!$currentRules) hidden @endif>
+                                        @foreach(config('severance.current_articles') as $value => $rule)
+                                            <option value="{{ $value }}" @selected($currentRules && !$needsArticleReview && $selectedArticle === (string) $value)>{{ $rule['label'] }}</option>
+                                        @endforeach
+                                    </optgroup>
+                                    <optgroup label="PP 35/2021" data-regime="legacy" @disabled($currentRules) @if($currentRules) hidden @endif>
+                                        @foreach(config('severance.articles') as $value => $label)
+                                            <option value="{{ $value }}" data-current-article="{{ config('severance.current_aliases')[$value] ?? '' }}" @selected(!$currentRules && !$needsArticleReview && $selectedArticle === (string) $value)>{{ $label }}</option>
+                                        @endforeach
+                                    </optgroup>
+                                </select>
+                                <small id="article-help">Daftar mengikuti tanggal akhir kerja. Untuk tanggal mulai 28 Oktober 2026, gunakan pasal UU 27/2026.</small>
+                            @else
+                                @php($shownArticle = $entry->calculation['article'] ?? $selectedArticle ?? $entry->article)
+                                <input id="article" class="form-control" readonly value="{{ config('severance.current_articles')[$shownArticle]['label'] ?? config('severance.articles')[$shownArticle] ?? $shownArticle ?? 'Belum diisi' }}">
+                            @endif
+                        </div>
+                        <div><label for="start-date" class="form-label">Awal perhitungan</label><input id="start-date" type="date" name="calculation_start" class="form-control" min="{{ $entry->entry_date->format('Y-m-d') }}" value="{{ $entry->calculation_start->format('Y-m-d') }}" required @readonly(!$canEdit)></div>
                         <div><label for="fare" class="form-label">Ongkos pulang (Rp)</label><input id="fare" type="number" min="0" max="999999999" step="0.01" name="return_fare" class="form-control" value="{{ $entry->return_fare }}" required @readonly(!$canEdit)></div>
                         <div class="severance-wide"><label for="reason" class="form-label">Pelanggaran / alasan</label><textarea id="reason" name="reason" class="form-control" maxlength="2000" rows="3" required @readonly(!$canEdit)>{{ $entry->reason }}</textarea></div>
                         @if($canEdit)<div class="severance-wide"><button class="btn btn-primary" type="submit">Simpan draf</button>
@@ -129,17 +166,50 @@ $actor = auth()->user();
             </form>@endif
         </div>
     </section>
-    @if($canHi)
+    @if($canHi && !$needsArticleReview)
     <section class="salary-card" id="hi-approval">
         <div class="salary-card-header">
             <div>
                 <h2>Persetujuan akhir Supervisor HI</h2>
-                <p>Isi sisa cuti, tampilkan pratinjau, lalu periksa pasal, masa kerja, upah, dan ongkos sebelum menyetujui.</p>
+                @if($currentRules && $isCompensation)
+                    <p>Periksa masa kontrak yang belum dibayar. Pratinjau mencakup bulan penuh dan sisa hari yang dihitung secara proporsional.</p>
+                @else
+                    <p>Isi sisa cuti, tampilkan pratinjau, lalu periksa pasal, masa kerja, upah, dan ongkos sebelum menyetujui.</p>
+                @endif
             </div>
         </div>
         <div class="salary-card-body">
+            @if($currentRules)
+                <p class="salary-note">Jika gugatan PHI didaftarkan sebelum 28 Oktober 2026, periksa aturan peralihan Pasal 300.</p>
+                @if($isCompensation)
+                    <p class="salary-note">Pastikan pekerja memenuhi syarat kompensasi. Untuk kontrak yang diakhiri lebih awal, periksa ganti rugi sisa kontrak dan pihak yang wajib membayar menurut Pasal 90.</p>
+                @else
+                    <p class="salary-note">Untuk upah harian atau satuan hasil, periksa konversi upah bulanan menurut Pasal 234.</p>
+                    @if($selectedArticle === '247')
+                        <p class="salary-note">Hasil pensiun menunjukkan hak bruto. Periksa manfaat pensiun yang dapat diperhitungkan menurut Pasal 248 secara terpisah.</p>
+                    @endif
+                @endif
+            @endif
             <form data-severance-form data-hi-form action="{{ route('severance.hi', $entry) }}" method="POST">@csrf<input type="hidden" name="revision" value="{{ $entry->revision }}"><input type="hidden" name="preview_hash" value="">
-                <div class="severance-leave"><label for="leave-days" class="form-label">Sisa cuti yang disahkan (hari)</label><input id="leave-days" name="leave_days" type="number" class="form-control" min="0" max="366" step="0.01" required aria-describedby="leave-help"><small id="leave-help">Wajib diisi manual; isi 0 bila tidak ada. Penggantian cuti = gaji pokok ÷ 25 × sisa cuti.</small></div>
+                @if($currentRules && $isCompensation)
+                    <input type="hidden" name="leave_days" value="0">
+                @else
+                    <div class="severance-leave"><label for="leave-days" class="form-label">Sisa cuti yang disahkan (hari)</label><input id="leave-days" name="leave_days" type="number" class="form-control" min="0" max="366" step="0.01" required aria-describedby="leave-help"><small id="leave-help">Isi 0 bila tidak ada. Penggantian cuti = gaji pokok ÷ 25 × sisa cuti.</small></div>
+                @endif
+                @if($currentRules && !$isCompensation)
+                    <div class="severance-leave mt-3">
+                        <label for="other-rights" class="form-label">Penggantian hak lain (Rp)</label>
+                        <input id="other-rights" name="other_rights" type="number" class="form-control" min="0" max="9999999999.99" step="0.01" aria-describedby="other-rights-help">
+                        <small id="other-rights-help">Opsional. Isi hak lain sesuai perjanjian kerja, peraturan perusahaan, atau perjanjian kerja bersama.</small>
+                    </div>
+                    @if($isSeparation)
+                        <div class="severance-leave mt-3">
+                            <label for="separation-policy-amount" class="form-label">Uang pisah menurut ketentuan perusahaan (Rp)</label>
+                            <input id="separation-policy-amount" name="separation_policy_amount" type="number" class="form-control" min="0" max="9999999999.99" step="0.01" aria-describedby="separation-amount-help">
+                            <small id="separation-amount-help">Opsional. Cantumkan nominal yang lebih menguntungkan sesuai perjanjian kerja, peraturan perusahaan, atau perjanjian kerja bersama.</small>
+                        </div>
+                    @endif
+                @endif
                 <button class="btn btn-outline-primary mt-3" type="submit" name="intent" value="preview" formnovalidate>Tampilkan pratinjau</button>
                 <div data-hi-preview class="severance-preview" hidden aria-live="polite">
                     <h3>Pratinjau untuk Supervisor HI</h3>
@@ -162,9 +232,9 @@ $actor = auth()->user();
                             </tfoot>
                         </table>
                     </div>
-                    <p class="salary-note">Uang pisah mengikuti pengali master perusahaan. Masa kerja dihitung dari tanggal; penghargaan masa kerja menggunakan tabel PP 35/2021 yang lengkap. Kompensasi PKWT memakai bulan penuh seperti master; tinjau sisa harinya.</p>
+                    @if(!$currentRules && $isCompensation)<p class="salary-note">Kompensasi PKWT pada periode ini memakai bulan penuh. Periksa sisa hari sebelum menyetujui.</p>@endif
                 </div>
-                <label class="form-check mt-4"><input type="checkbox" class="form-check-input" name="reviewed" value="1"><span>Saya telah memeriksa dasar pasal, periode yang belum dibayar, sisa cuti, komponen upah, ongkos pulang, dan seluruh rincian hitung, serta kesesuaiannya dengan ketentuan yang berlaku.</span></label>
+                <label class="form-check mt-4"><input type="checkbox" class="form-check-input" name="reviewed" value="1"><span>Saya telah memeriksa dasar pasal, periode perhitungan, upah, dan seluruh hak yang berlaku pada pengajuan ini.</span></label>
                 <button class="btn btn-primary mt-3" type="submit" name="intent" value="approve" data-hi-approve disabled>Setujui dan buka hasil untuk staf HI</button>
                 <p data-form-error class="severance-error" role="alert"></p>
             </form>
@@ -190,7 +260,7 @@ $actor = auth()->user();
     </section>
     @else<div class="alert alert-info">Hasil final, cetak, dan export tersedia setelah Supervisor HI menyetujui.</div>@endif
     @if($canPayroll || $canHi)
-    <details class="salary-card">
+    <details class="salary-card" id="severance-revision">
         <summary class="salary-card-header">Kembalikan ke staf HI untuk revisi</summary>
         <div class="salary-card-body">
             <form data-severance-form data-confirm="Kembalikan pengajuan? Setelah staf memperbaiki, persetujuan Payroll dan HI harus diulang." action="{{ route('severance.reject', $entry) }}" method="POST">@csrf<input type="hidden" name="revision" value="{{ $entry->revision }}"><label for="return-note" class="form-label">Alasan pengembalian</label><textarea id="return-note" class="form-control" name="note" maxlength="500" rows="3" required></textarea><button class="btn btn-outline-danger mt-3" type="submit">Kembalikan untuk revisi</button>

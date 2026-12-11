@@ -27,15 +27,33 @@
             });
             container.find('[data-preview-total]').text(currency.format(data.calculation.total));
             container.find('[data-preview-total-label]').text(data.calculation.total_label);
-            container.find('[data-preview-tenure]').text('Masa perhitungan: ' + data.calculation.years + ' tahun ' + data.calculation.months + ' bulan ' + data.calculation.days + ' hari.');
+            container.find('[data-preview-tenure]').text('Pasal ' + data.calculation.article + ' · Masa perhitungan ' + data.calculation.years + ' tahun ' + data.calculation.months + ' bulan ' + data.calculation.days + ' hari.');
             form.find('[name="preview_hash"]').val(data.preview_hash);
             container.prop('hidden', false);
             form.find('[data-hi-approve]').prop('disabled', false);
         }
 
-        $('[data-hi-form] [name="leave_days"]').on('input', function () {
+        $('[data-article-cutoff] [name="termination_date"]').on('change', function () {
+            if (!this.value) { return; }
+            const form = $(this.form);
+            const select = form.find('[name="article"]');
+            const target = this.value >= form.attr('data-article-cutoff') ? 'current' : 'legacy';
+            const active = select.find('optgroup[data-regime="' + target + '"]');
+            if (!active.prop('disabled')) { return; }
+
+            const selected = select.find(':selected');
+            const alternative = target === 'current' ? selected.attr('data-current-article') : active.find('option').filter(function () {
+                return selected.val() && $(this).attr('data-current-article') === selected.val();
+            }).val();
+            select.find('optgroup').prop({ disabled: true, hidden: true });
+            active.prop({ disabled: false, hidden: false });
+            select.val(alternative || '');
+        });
+
+        $('[data-hi-form] input[type="number"]').on('input', function () {
             const form = $(this.form);
             form.find('[name="preview_hash"]').val('');
+            form.find('[name="reviewed"]').prop('checked', false);
             form.find('[data-hi-preview]').prop('hidden', true);
             form.find('[data-hi-approve]').prop('disabled', true);
         });

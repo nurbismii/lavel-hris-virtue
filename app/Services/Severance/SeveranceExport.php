@@ -77,7 +77,10 @@ class SeveranceExport
         $sheet = $book->getActiveSheet();
         $sheet->setCellValue('A1', 'PENGAJUAN DAN HASIL PERHITUNGAN PESANGON');
         $sheet->setCellValue('A2', 'Nilai bruto sebelum pajak. Hanya pengajuan yang telah disetujui Supervisor Payroll dan Supervisor HI.');
-        $extra = ['TANGGAL AKHIR KERJA', 'AWAL PERHITUNGAN', 'A. PESANGON / KOMPENSASI / UANG PISAH', 'B. PENGHARGAAN MASA KERJA', 'C. PENGGANTIAN HAK CUTI', 'TOTAL BRUTO', 'PERIODE V PAYSLIP FULL', 'Supervisor PAYROLL', 'WAKTU APPROVAL PAYROLL', 'Supervisor HI', 'WAKTU APPROVAL HI'];
+        $sheet->setCellValue('A4', 'Kolom pasal menggunakan dasar yang tercatat pada hasil final.');
+        $extra = ['TANGGAL AKHIR KERJA', 'AWAL PERHITUNGAN', 'A. PESANGON / KOMPENSASI / UANG PISAH',
+            'B. PENGHARGAAN MASA KERJA', 'C. PENGGANTIAN HAK CUTI', 'TOTAL BRUTO', 'PERIODE V PAYSLIP FULL',
+            'Supervisor PAYROLL', 'WAKTU APPROVAL PAYROLL', 'Supervisor HI', 'WAKTU APPROVAL HI', 'PENGGANTIAN HAK LAIN'];
         $this->row($sheet, 7, array_merge(SeveranceWorkbook::HEADINGS, $extra));
         $sheet->setCellValue('M7', 'D. ONGKOS PULANG');
         $details = $book->createSheet()->setTitle('RINCIAN HITUNG');
@@ -89,6 +92,7 @@ class SeveranceExport
             foreach ($entries->cursor() as $entry) {
                 $result = $entry->calculation;
                 abort_unless($result && hash_equals($entry->calculation_hash, hash('sha256', json_encode($result))), 409, 'Arsip perhitungan tidak konsisten. Hubungi admin.');
+                $article = (string) ($result['article'] ?? $entry->article);
                 $salary = $entry->salary_snapshot;
                 $metadata = $entry->source_metadata ?? [];
                 $lines = array_column($result['lines'], 'amount', 'code');
@@ -109,12 +113,12 @@ class SeveranceExport
                     $metadata['J'] ?? '',
                     $metadata['K'] ?? '',
                     $entry->reason,
-                    (float) $entry->return_fare,
+                    $lines['return_fare'] ?? 0,
                     $salary['basic_salary'],
                     $salary['tenure_allowance'],
                     $salary['position_allowance'],
                     (float) $entry->leave_days,
-                    (string) $entry->article,
+                    $article,
                     $metadata['S'] ?? '',
                     $metadata['T'] ?? '',
                     Date::PHPToExcel($entry->termination_date),
@@ -127,7 +131,8 @@ class SeveranceExport
                     $approvers['payroll_approved'] ?? $entry->payroll_approved_by,
                     $entry->payroll_approved_at->timezone('Asia/Makassar')->format('Y-m-d H:i:s'),
                     $approvers['hi_approved'] ?? $entry->hi_approved_by,
-                    $entry->hi_approved_at->timezone('Asia/Makassar')->format('Y-m-d H:i:s')
+                    $entry->hi_approved_at->timezone('Asia/Makassar')->format('Y-m-d H:i:s'),
+                    $lines['other_rights'] ?? 0,
                 ];
                 $this->row($sheet, $row++, $values);
                 $display = app(SeveranceResultFormatter::class)->format($result);
@@ -135,7 +140,7 @@ class SeveranceExport
                     $this->row($details, $detailRow++, [
                         (string) $entry->employee_nik,
                         $entry->employee_name,
-                        (string) $entry->article,
+                        $article,
                         $line['label'],
                         $line['formula'],
                         $line['amount'],
@@ -143,7 +148,7 @@ class SeveranceExport
                     ]);
                 }
                 $this->row($details, $detailRow, [(string) $entry->employee_nik, $entry->employee_name,
-                    (string) $entry->article, $display['total_label'], 'Jumlah komponen di atas (bruto sebelum pajak)',
+                    $article, $display['total_label'], 'Jumlah komponen di atas (bruto sebelum pajak)',
                     $result['total'], $result['rules_version']]);
                 $details->getStyle('A' . $detailRow . ':G' . $detailRow)->getFont()->setBold(true);
                 $detailRow++;
@@ -151,7 +156,7 @@ class SeveranceExport
                     $history->update(['success_count' => $processed]);
                 }
             }
-            $this->style($sheet, 'AE', $row - 1, 7);
+            $this->style($sheet, 'AF', $row - 1, 7);
             $this->style($details, 'G', $detailRow - 1, 1);
             $details->getColumnDimension('D')->setWidth(36);
             $details->getColumnDimension('E')->setWidth(60);
@@ -159,7 +164,7 @@ class SeveranceExport
             foreach (['D', 'U', 'V'] as $col) {
                 $sheet->getStyle($col . '8:' . $col . ($row - 1))->getNumberFormat()->setFormatCode('dd mmm yyyy');
             }
-            foreach (['M', 'N', 'O', 'P', 'W', 'X', 'Y', 'Z'] as $col) {
+            foreach (['M', 'N', 'O', 'P', 'W', 'X', 'Y', 'Z', 'AF'] as $col) {
                 $sheet->getStyle($col . '8:' . $col . ($row - 1))->getNumberFormat()->setFormatCode('#,##0.00');
             }
             $details->getStyle('F2:F' . ($detailRow - 1))->getNumberFormat()->setFormatCode('#,##0.00');
@@ -187,8 +192,9 @@ class SeveranceExport
         $book = new Spreadsheet();
         $sheet = $book->getActiveSheet()->setTitle('PENGAJUAN');
         $sheet->mergeCells('A1:T1')->setCellValue('A1', 'PENGAJUAN PESANGON DAN KOMPENSASI');
-        $sheet->mergeCells('A2:T2')->setCellValue('A2', 'Isi NIK, alasan, ongkos pulang (M), dan pasal mulai baris 8. Biodata utama diambil dari HRIS.');
-        $sheet->mergeCells('A3:T3')->setCellValue('A3', 'Gaji dan tunjangan diisi otomatis setelah approval Supervisor Payroll. Sisa cuti wajib diisi Supervisor HI.');
+        $sheet->mergeCells('A2:T2')->setCellValue('A2', 'Isi NIK, alasan, dan ongkos pulang (M) mulai baris 8. Biodata utama diambil dari HRIS.');
+        $sheet->mergeCells('A3:T3')->setCellValue('A3', 'Gaji dan tunjangan diisi otomatis setelah persetujuan Supervisor Payroll. Supervisor HI mengisi sisa cuti sesuai jenis pengajuan.');
+        $sheet->mergeCells('A4:T4')->setCellValue('A4', 'Untuk akhir kerja mulai 28 Oktober 2026, gunakan pasal UU 27/2026. Pasal juga dapat dipilih dari daftar di detail draf setelah impor.');
         $this->row($sheet, 7, SeveranceWorkbook::HEADINGS);
         $this->style($sheet, 'T', 8, 7);
         $sheet->getStyle('B:B')->getNumberFormat()->setFormatCode('@');
